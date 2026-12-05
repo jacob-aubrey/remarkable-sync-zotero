@@ -40,17 +40,7 @@ var NotableUI = {
         if (Array.isArray(recent[kind])) this.folderRecents[kind] = recent[kind].filter(key => typeof key === 'string').slice(0, 6);
       }
     } catch (_) {} // Missing preferences must not prevent startup.
-    const queuePath = PathUtils.join(this.statePath, 'filing-queue.json');
-    if (await IOUtils.exists(queuePath)) {
-      try {
-        const saved = JSON.parse(await IOUtils.readUTF8(queuePath));
-        if (!Array.isArray(saved.jobs) || saved.jobs.some(job => !this.validFilingJob(job))
-          || new Set(saved.jobs.map(job => job.id)).size !== saved.jobs.length) throw Error('Invalid filing queue');
-        this.filingQueue = saved.jobs;
-        // Restoring approvals never starts transfers without a visible resume.
-        this.filingQueuePaused = !!saved.jobs.length;
-      } catch (_) { this.queueError = 'The saved filing queue could not be read. Your papers remain pending.'; }
-    }
+    await this.loadFilingQueue();
     const tagPath = PathUtils.join(this.statePath, 'tag-edits.json');
     if (await IOUtils.exists(tagPath)) {
       try {
@@ -783,7 +773,7 @@ var NotableUI = {
       job.updated = Date.now();
       if (message !== 'Still working...') {
         job.receivedProgress = true;
-        if (job.pauseRequested && !job.cancelSent) this.cancelSyncForPause(job);
+        if (job.stopping && !job.cancelSent && (job.pauseRequested || job.yielding)) this.cancelActiveSync(job);
         job.detail = message;
         // Use the tablet sweep's count across all steps for the same paper.
         const count = /^(Syncing linked paper|Checking new tablet paper|Received tablet PDF) (\d+) of (\d+)(?=[:…])/.exec(message);
@@ -851,7 +841,7 @@ var NotableUI = {
   syncStatusMessage() {
     const config = this.latest?.config || {};
     const job = this.operation?.method === 'sync' ? this.operation : null;
-    const mode = job?.yielding ? 'Finishing the current paper before filing…'
+    const mode = job?.yielding ? 'Stopping sync so filing can continue…'
       : this.pausing || job?.stopping ? 'Stopping sync…'
       : job?.scoped ? 'Syncing selected PDFs with reMarkable…' : job ? 'Syncing with reMarkable…'
       : config.sync_paused || this.syncPausedForCycle ? 'Sync paused'
@@ -867,6 +857,9 @@ var NotableUI = {
       return 'No folder connected. Choose your folders in Setup; syncing is off.';
     }
     if (this.syncFailure) return this.syncFailure;
+    if (this.operation?.method === 'sync' && this.latest?.status?.state === 'paused') {
+      return this.operation.stopping ? 'Waiting for the current sync step to finish.' : 'Checking the connection…';
+    }
     if (this.latest?.folder_issues?.length) return 'Folder sync needs a decision. Open Sync Conflicts.';
     const issues = this.latest?.status?.result?.review || [];
     const pending = this.latest?.reviews?.length || 0;
@@ -986,17 +979,15 @@ var NotableUI = {
       && !this.latest.config.sync_paused && !!this.latest.config.automatic
       && !this.view?.document?.querySelector?.('dialog[open]');
   },
-  async yieldSyncForFiling() {
-    if (this.launching) { try { await this.launching; } catch (_) { return; } }
+  yieldSyncForFiling() {
     const operation = this.operation;
-    if (operation?.method !== 'sync' || operation.stopping || this.pausing || !this.process) return;
+    if (operation?.method !== 'sync' || operation.scoped || operation.stopping || this.pausing) return;
     // Approvals have already been saved before asking the single writer to
     // yield. Transient cancel stops at its existing safe boundary; it does
     // not change automatic-sync settings or start another sync afterwards.
     operation.stopping = true; operation.yielding = true;
     this.updateActivity(); this.badge();
-    try { await this.requestSyncCancel('filing_priority'); }
-    catch (error) { this.message(error.message, true); }
+    if (operation.receivedProgress) return this.cancelActiveSync(operation);
   },
   requestSyncCancel(reason) {
     const process = this.process;
@@ -1019,17 +1010,17 @@ var NotableUI = {
     job.stopping = true;
     job.pauseRequested = true;
     this.updateActivity(); this.badge();
-    if (job.receivedProgress) return this.cancelSyncForPause(job);
+    if (job.receivedProgress) return this.cancelActiveSync(job);
   },
-  async cancelSyncForPause(job) {
+  async cancelActiveSync(job) {
     // The helper clears its stop flag at startup. Wait for progress from
     // this check before sending the existing safe-stop command.
     job.cancelSent = true;
     try {
-      await this.requestSyncCancel('sync_pause');
+      await this.requestSyncCancel(job.yielding ? 'filing_priority' : 'sync_pause');
     } catch (error) {
       if (this.operation !== job) return;
-      job.stopping = job.pauseRequested = false;
+      job.stopping = job.pauseRequested = job.yielding = false;
       this.message(error.message, true); this.badge();
     }
   },
@@ -1039,7 +1030,9 @@ var NotableUI = {
     this.pausing = true; clearTimeout(this.timer); this.timer = null;
     this.cancelAfterSync('Sync was paused. Review the item and choose the action again.', true);
     this.filingQueuePaused = true;
-    try { await this.saveFilingQueue(); } catch (_) { this.queueError = 'The queue could not be saved. Sync is being paused.'; }
+    if (!this.filingQueueReadError) {
+      try { await this.saveFilingQueue(); } catch (_) { this.queueError = 'The queue could not be saved. Sync is being paused.'; }
+    }
     if (this.operation) { this.operation.stopping = true; this.operation.yielding = false; }
     if (this.latest?.config) this.latest.config.sync_paused = true;
     this.disable(this.busy); this.badge();
@@ -1297,7 +1290,10 @@ var NotableUI = {
         this.searchRefreshWaiting = false;
         this.scheduleSearchRefresh();
       }
-      if (syncing) this.badge();
+      if (syncing) {
+        this.badge();
+        if (this.latest?.status?.state === 'paused') this.message(this.statusMessage());
+      }
       // A local evidence check must not resume queued external writes.
       if (this.reviewUpgradeWaiting && this.view && !this.view.closed) {
         this.reviewUpgradeWaiting = false; this.prepareReviewGuidance();
@@ -1535,7 +1531,23 @@ var NotableUI = {
       }).dataset.browse = 'true';
     }
   },
+  async loadFilingQueue() {
+    const path = PathUtils.join(this.statePath, 'filing-queue.json');
+    try {
+      const saved = await IOUtils.exists(path) ? JSON.parse(await IOUtils.readUTF8(path)) : {jobs: []};
+      if (!Array.isArray(saved?.jobs) || saved.jobs.some(job => !this.validFilingJob(job))
+        || new Set(saved.jobs.map(job => job.id)).size !== saved.jobs.length) throw Error('Invalid filing queue');
+      this.filingQueue = saved.jobs;
+      // Restoring approvals never starts transfers without a visible resume.
+      this.filingQueuePaused = !!saved.jobs.length;
+      this.filingQueueReadError = '';
+    } catch (error) {
+      this.filingQueueReadError = 'The saved filing queue could not be read. Your papers remain pending.';
+      this.recordTransport('filing_queue_read_failed', {error_type: error.name});
+    }
+  },
   saveFilingQueue() {
+    if (this.filingQueueReadError) return Promise.reject(Error(this.filingQueueReadError));
     const path = PathUtils.join(this.statePath, 'filing-queue.json');
     // Snapshot only after earlier writes and their rollback continuations have
     // settled; a queued write must never resurrect a rejected approval.
@@ -1545,6 +1557,7 @@ var NotableUI = {
   },
   validFilingJob(job) {
     const text = value => typeof value === 'string' && value.length > 0;
+    const record = value => !!value && typeof value === 'object' && !Array.isArray(value);
     if (!job || typeof job !== 'object' || !text(job.id) || !text(job.connection)
       || !['approve', 'approve_routine'].includes(job.method) || !job.params || typeof job.params !== 'object' || Array.isArray(job.params)) return false;
     const params = job.params;
@@ -1553,8 +1566,17 @@ var NotableUI = {
     for (const tags of [params.tags, params.keyword_tags]) {
       if (tags != null && (!Array.isArray(tags) || tags.some(tag => !text(tag)))) return false;
     }
-    if (params.citation != null && (typeof params.citation !== 'object' || Array.isArray(params.citation)
-        || Object.values(params.citation).some(value => typeof value !== 'string'))) return false;
+    const citation = params.citation;
+    if (citation != null) {
+      if (!record(citation)) return false;
+      if (Object.hasOwn(citation, 'native')) {
+        const draft = citation.native;
+        // Zotero's citation editor stores a structured draft. The worker
+        // validates its fields, creators, and current reference evidence.
+        if (Object.keys(citation).length !== 1 || !record(draft) || !text(draft.item_type)
+          || !record(draft.fields) || !record(draft.before)) return false;
+      } else if (Object.values(citation).some(value => typeof value !== 'string')) return false;
+    }
     return job.method === 'approve' ? text(params.identity) && text(params.digest)
       : text(params.collection) && Array.isArray(params.entries) && params.entries.length > 0
         && params.entries.every(row => row && text(row.id) && text(row.digest))
@@ -1573,6 +1595,7 @@ var NotableUI = {
     return new Set(this.filingQueue.flatMap(job => job.method === 'approve' ? [job.params.identity] : job.params.entries.map(row => row.id)));
   },
   async queueFiling(method, params, title) {
+    if (this.filingQueueReadError) throw Error(this.filingQueueReadError + ' Choose Retry loading filing queue.');
     if (this.busy && ['check_inbox', 'recheck_review', 'acknowledge_review_finding'].includes(this.operation?.method)) {
       throw Error('Wait for the local review check to finish, then approve the updated review.');
     }
@@ -1581,6 +1604,7 @@ var NotableUI = {
       throw Error('This saved review needs its local update before filing. Your choices have been kept.');
     }
     const job = {id: `${Date.now()}-${++this.serial}`, method, params: JSON.parse(JSON.stringify(params)), title: title || params.title || 'Reviewed paper', connection: this.filingConnection()};
+    if (!this.validFilingJob(job)) throw Error('These filing choices could not be saved. Recheck the paper in Inbox before trying again.');
     let added = false;
     await this.changeFilingQueue(() => {
       if (!ids.some(id => this.queuedReviewIds().has(id))) { this.filingQueue.push(job); added = true; }
@@ -1604,7 +1628,8 @@ var NotableUI = {
     if (this.view && !this.view.closed) this.render();
   },
   async drainFilings() {
-    if (this.busy || this.drainingFilings || this.filingQueuePaused || this.stopped || !this.filingQueue.length) return;
+    if (this.busy || this.pausing || this.drainingFilings || this.filingQueuePaused
+      || this.filingQueueReadError || this.stopped || !this.filingQueue.length) return;
     this.drainingFilings = true;
     let filed = false;
     try {
@@ -1640,23 +1665,41 @@ var NotableUI = {
     } catch (error) {
       this.filingQueuePaused = true; this.queueError = error.message;
     } finally {
-      this.activeFiling = null; this.drainingFilings = false;
-      await this.saveFilingQueue();
+      this.activeFiling = null;
+      try { await this.saveFilingQueue(); }
+      catch (_) {
+        this.filingQueuePaused = true;
+        this.queueError = 'The filing queue could not be saved. Resume queued filings to retry.';
+      } finally { this.drainingFilings = false; }
       this.schedule(filed ? 1000 : undefined);
       if (this.view && !this.view.closed) this.render();
-      if (this.filingQueue.length && !this.filingQueuePaused && !this.stopped) this.drainFilings().catch(error => this.message(error.message, true));
+      if (!this.busy && !this.pausing && this.filingQueue.length && !this.filingQueuePaused && !this.stopped) {
+        this.drainFilings().catch(error => this.message(error.message, true));
+      }
     }
   },
   renderFilingQueue(parent) {
-    if (!this.filingQueue.length && !this.queueError) return;
+    if (!this.filingQueue.length && !this.queueError && !this.filingQueueReadError) return;
     const queue = this.el('details', '', parent, {class: 'filing-queue'});
     queue.open = !!this.filingQueueOpen;
     queue.addEventListener('toggle', () => { if (queue.isConnected) this.filingQueueOpen = queue.open; });
-    const state = this.queueError ? 'need attention' : this.filingQueuePaused ? 'paused' : 'queued';
+    if (this.filingQueueReadError) {
+      queue.open = true;
+      this.el('summary', 'Filing queue needs attention', queue);
+      this.el('p', this.filingQueueReadError, queue, {class: 'message error'});
+      const retry = this.button('Retry loading filing queue', queue, async () => {
+        await this.loadFilingQueue();
+        this.render();
+      });
+      retry.dataset.browse = 'true';
+      return;
+    }
+    const state = this.queueError ? (this.filingQueue.length === 1 ? 'needs attention' : 'need attention')
+      : this.filingQueuePaused ? 'paused' : 'queued';
     this.el('summary', `${this.filingQueue.length} filing ${this.filingQueue.length === 1 ? 'job' : 'jobs'} ${state}`, queue);
     const card = this.el('div', '', queue, {class: 'filing-queue-jobs', tabindex: '0', 'aria-label': 'Saved filing jobs'});
-    this.el('p', this.operation?.method === 'sync'
-      ? 'Your choices are saved. Sync is finishing its current paper so filing can continue. You can keep reviewing.'
+    this.el('p', this.operation?.yielding && !this.filingQueuePaused
+      ? 'Your choices are saved. Filing starts after sync stops.'
       : 'Your choices are saved and will be filed one at a time. Approved transfers run at the next sync.', card);
     if (this.queueError) {
       this.el('p', this.queueError, card, {class: 'message error'});
@@ -1664,7 +1707,13 @@ var NotableUI = {
     }
     if (this.filingQueuePaused && this.filingQueue.length) {
       const resume = this.button('Resume queued filings', card, async () => {
-        this.queueError = ''; this.filingQueuePaused = false; await this.saveFilingQueue(); await this.drainFilings();
+        try { await this.saveFilingQueue(); }
+        catch (error) {
+          this.queueError = 'The filing queue could not be saved. Try resuming again.';
+          this.render();
+          throw error;
+        }
+        this.queueError = ''; this.filingQueuePaused = false; await this.drainFilings();
       }, true); resume.dataset.browse = 'true';
     }
     for (const job of this.filingQueue) {
@@ -1784,7 +1833,7 @@ var NotableUI = {
     if (stop) stop.disabled = !!this.pausing || !!job?.stopping;
     if (!job || !visibleBusy) return;
     const seconds = Math.floor((Date.now() - job.started) / 1000);
-    const title = job.yielding ? 'Finishing the current paper so filing can continue…' : job.stopping ? 'Stopping the current check…' : job.title;
+    const title = job.yielding ? 'Stopping sync so filing can continue…' : job.stopping ? 'Stopping the current check…' : job.title;
     for (const [id, text] of [['activity-title', title], ['activity-detail', job.detail]]) {
       const node = doc.getElementById(id); if (node.textContent !== text) node.textContent = text;
     }

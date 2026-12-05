@@ -311,6 +311,28 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 self.worker._catalog(self.zot, self.cloud)
 
+    def test_cancel_during_linked_catalog_finishes_only_the_current_paper(self):
+        papers = [self.cloud.upload_pdf(pdf_bytes(), name, self.croot.id, str(uuid.uuid4()), self.croot.id)
+                  for name in ('First paper', 'Second paper')]
+        self.worker.state.write('documents', {paper.id: {'parent': f'PARENT{n}', 'source_key': f'SOURCE{n}'}
+                                              for n, paper in enumerate(papers, 1)})
+        for n in (1, 2):
+            self.zot.items[f'PARENT{n}'] = {'key': f'PARENT{n}', 'itemType': 'journalArticle'}
+            self.zot.items[f'SOURCE{n}'] = {'key': f'SOURCE{n}', 'parentItem': f'PARENT{n}'}
+        original_get = self.zot.get
+
+        def stop_on_first_parent(kind, key):
+            if key == 'PARENT1':
+                self.worker.stop.set()
+            return original_get(kind, key)
+
+        with patch.object(self.zot, 'get', side_effect=stop_on_first_parent) as get:
+            with self.assertRaises(InterruptedError):
+                self.worker.sync()
+        self.assertIn(unittest.mock.call('item', 'SOURCE1'), get.call_args_list)
+        self.assertNotIn(unittest.mock.call('item', 'PARENT2'), get.call_args_list)
+        self.assertEqual(set(self.worker.state.read('documents')), {paper.id for paper in papers})
+
     def test_one_tablet_home_allows_multiple_research_collections(self):
         self.add_pdf()
         self.zot.collection_records['TOPIC234'] = {'key': 'TOPIC234', 'name': 'Research topic', 'parentCollection': False}

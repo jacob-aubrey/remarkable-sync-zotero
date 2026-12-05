@@ -13,8 +13,8 @@ function fixture() {
   ui.statePath = 'synthetic'; ui.stopped = false;
   ui.refreshCollectionNames = () => {};
   ui.latest = {config: {zotero_root: 'Z', tablet_root: 'C'}, status: {}, reviews: [{id: 'one'}, {id: 'two'}]};
-  ui.disable = ui.updateActivity = ui.schedule = ui.badge = ui.message = () => {};
-  return {ui, writes};
+  ui.disable = ui.updateActivity = ui.schedule = ui.badge = ui.message = ui.recordTransport = () => {};
+  return {ui, writes, context};
 }
 function reviewFixture() {
   const {ui} = fixture(); const fields = new Map(), buttons = new Map();
@@ -58,7 +58,7 @@ async function main() {
     params.filename = 'Changed after clicking.pdf';
     assert.equal(calls.length, 1, 'Queued approval must wait for the current batch');
     assert.equal(writes.at(-1).jobs[0].params.filename, 'Chosen.pdf');
-    await ui.queueFiling('approve', {identity: 'two'}, 'Duplicate click');
+    await ui.queueFiling('approve', {identity: 'two', digest: 'original'}, 'Duplicate click');
     assert.equal(ui.filingQueue.length, 1);
     release(); await batch;
     await waitFor(() => !ui.drainingFilings && !ui.filingQueue.length);
@@ -70,14 +70,14 @@ async function main() {
   {
     const {ui} = fixture(); const calls = [];
     ui.rpc = async method => { calls.push(method); throw Error('The file changed'); };
-    await ui.queueFiling('approve', {identity: 'one'}, 'Paper one');
+    await ui.queueFiling('approve', {identity: 'one', digest: 'original'}, 'Paper one');
     assert.equal(ui.filingQueue.length, 1); assert.equal(ui.filingQueuePaused, true);
     assert.match(ui.queueError, /file changed/);
     await ui.drainFilings(); assert.equal(calls.length, 1, 'Failure must not retry automatically');
   }
   {
     const {ui} = fixture(); ui.busy = true;
-    await ui.queueFiling('approve', {identity: 'one'}, 'Paper one');
+    await ui.queueFiling('approve', {identity: 'one', digest: 'original'}, 'Paper one');
     ui.busy = false; ui.latest.config.tablet_root = 'different';
     ui.rpc = async () => { throw Error('Wrong connection reached the worker'); };
     await ui.drainFilings(); assert.match(ui.queueError, /different folder connection/);
@@ -98,9 +98,14 @@ async function main() {
     };
     const sync = ui.action('sync');
     await waitFor(() => !!releaseSync);
-    await ui.queueFiling('approve', {identity: 'one'}, 'One');
-    await ui.queueFiling('approve', {identity: 'two'}, 'Two');
+    ui.latest.status = {state: 'paused', message: 'Sync stopped. Your files and pending reviews were retained.'};
+    await ui.queueFiling('approve', {identity: 'one', digest: 'original'}, 'One');
+    await ui.queueFiling('approve', {identity: 'two', digest: 'original'}, 'Two');
     assert.equal(ui.filingQueue.length, 2, 'Both decisions save while the single writer is syncing');
+    assert.match(ui.statusMessage(), /waiting for the current sync step/i, 'Hide the previous check’s stopped state during the handoff');
+    ui.receiveProgress({message: 'Still working...'});
+    assert.equal(cancellations.length, 0, 'A heartbeat may precede the worker resetting the stop flag');
+    ui.receiveProgress({message: 'Checking new papers and existing links…'});
     assert.equal(cancellations.length, 1, 'Several approvals request only one safe transient cancellation');
     assert.equal(cancellations[0].method, 'cancel');
     assert.notEqual(ui.latest.config.sync_paused, true, 'Yielding must preserve the user\'s sync preference');
@@ -117,7 +122,7 @@ async function main() {
       if (calls.length > 1) ui.latest.reviews = [];
       return ui.latest;
     };
-    await ui.queueFiling('approve_routine', {entries: [{id: 'one'}, {id: 'two'}]}, 'Two papers');
+    await ui.queueFiling('approve_routine', {collection: 'Z', entries: [{id: 'one', digest: 'a'}, {id: 'two', digest: 'b'}]}, 'Two papers');
     assert.equal(ui.filingQueuePaused, true);
     assert.deepEqual(writes.at(-1).jobs[0].params.entries.map(row => row.id), ['two'], 'Keep unfinished approvals after Stop');
     ui.filingQueuePaused = false;
@@ -128,9 +133,42 @@ async function main() {
     const {ui} = fixture(); let calls = 0;
     ui.saveFilingQueue = async () => { throw Error('Disk is full'); };
     ui.rpc = async () => { calls++; };
-    await assert.rejects(ui.queueFiling('approve', {identity: 'one'}, 'One'), /Disk is full/);
+    await assert.rejects(ui.queueFiling('approve', {identity: 'one', digest: 'original'}, 'One'), /Disk is full/);
     assert.equal(calls, 0, 'Unsaved decisions must never reach the writer');
     assert.equal(ui.filingQueue.length, 0, 'A failed save must leave the paper editable in Review');
+  }
+  {
+    const original = fixture();
+    const native = {item_type: 'journalArticle', fields: {DOI: '10.1234/example',
+      creators: [{creatorType: 'author', name: 'Research Group'}]}, before: {DOI: '', creators: []}};
+    original.ui.busy = true;
+    await original.ui.queueFiling('approve', {identity: 'one', digest: 'original', title: 'Paper',
+      citation: {native}}, 'Paper');
+    const {ui, writes, context} = fixture();
+    const saved = JSON.stringify(original.writes.at(-1));
+    context.IOUtils.exists = async () => true;
+    context.IOUtils.readUTF8 = async () => { throw Error('Queue temporarily locked'); };
+    await ui.loadFilingQueue();
+    assert.match(ui.filingQueueReadError, /could not be read/);
+    await assert.rejects(ui.queueFiling('approve', {identity: 'two', digest: 'original'}, 'Paper two'), /Retry loading/);
+    await assert.rejects(ui.saveFilingQueue(), /could not be read/);
+    assert.equal(writes.length, 0, 'A failed restore must never overwrite an older approval');
+    context.IOUtils.readUTF8 = async () => saved;
+    await ui.loadFilingQueue();
+    assert.equal(ui.filingQueueReadError, '');
+    assert.equal(ui.filingQueuePaused, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(ui.filingQueue[0].params.citation)), {native});
+    let approval;
+    ui.rpc = async (_method, params) => {
+      approval = params;
+      return {...ui.latest, reviews: [{id: 'two'}]};
+    };
+    await ui.drainFilings();
+    assert.equal(approval, undefined, 'Restored approvals wait for the user to resume');
+    ui.filingQueuePaused = false;
+    await ui.drainFilings();
+    assert.deepEqual(JSON.parse(JSON.stringify(approval.citation)), {native});
+    assert.equal(writes.at(-1).jobs.length, 0);
   }
   {
     const {ui} = fixture(); let releaseSave, releaseSync;
@@ -183,7 +221,7 @@ async function main() {
   }
   {
     const {ui} = fixture(); ui.busy = true;
-    await ui.queueFiling('approve', {identity: 'one'}, 'One');
+    await ui.queueFiling('approve', {identity: 'one', digest: 'original'}, 'One');
     const job = ui.filingQueue[0]; ui.activeFiling = job.id;
     await assert.rejects(ui.removeFiling(job), /already being filed/);
     ui.activeFiling = null;

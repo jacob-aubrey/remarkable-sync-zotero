@@ -1370,6 +1370,8 @@ class Worker:
         native = self._catalog_local(client)
         documents = self.state.read("documents", {})
         excluded = connections.exclusions(self.directory, self.config)
+        if self.stop.is_set():
+            raise InterruptedError('Sync stopped')
         self.scan_inbox(catalog=True)
         self.progress('Reading reMarkable’s file list…')
         catalog = cloud.library()
@@ -1448,6 +1450,8 @@ class Worker:
                         self.review.reopen(previous['id'], digest, payload, applying=interrupted_changed)
                     self.review.offer("cloud", item.id, digest, payload)
         for row in self.review.rows():
+            if self.stop.is_set():
+                raise InterruptedError('Sync stopped')
             if row["kind"] in {"zotero", "inbox"} and row["payload"]["path"].lower().endswith(".pdf"):
                 from .zotero_bulk import title_key
                 name = title_key(Path(row["payload"]["path"]).stem)
@@ -1456,6 +1460,8 @@ class Worker:
                                                        and name == title_key(Path(r["title"]).stem)]}
                 self.review.offer(row["kind"], row["identity"], row["digest"], payload, expected=row)
         for identity, link in documents.items():
+            if self.stop.is_set():
+                raise InterruptedError('Sync stopped')
             if identity in held_papers:
                 continue  # A folder change is not evidence of an individual paper deletion.
             item = next((r for r in catalog if r.id == identity), None)
@@ -2188,6 +2194,8 @@ class Worker:
                 self.trace.event("stage", name="cataloging_sources")
                 self.progress('Checking new papers and existing links…')
                 self._catalog(client, cloud)
+                if self.stop.is_set():
+                    raise InterruptedError('Sync stopped')
                 self.trace.event("stage", name="refreshing_review_policy")
                 self.progress('Checking Zotero matches and saved review decisions…')
                 native_catalog = client.review_action('catalog')
