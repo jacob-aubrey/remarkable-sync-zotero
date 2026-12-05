@@ -22,7 +22,7 @@ window.addEventListener('load', () => {
     const apply = document.getElementById('citation-apply');
     const extra = draft.item.getField('extra');
     identifier.value = draft.item.getField('DOI') || /^DOI:\s*(\S+)/im.exec(extra)?.[1]
-      || /^PMID:\s*(\d+)/im.exec(extra)?.[1] || '';
+      || /^PMID:\s*(\d+)/im.exec(extra)?.[1] || draft.identifier || '';
     document.getElementById('citation-lookup').addEventListener('submit', async event => {
       event.preventDefault();
       if (lookup.disabled) return;

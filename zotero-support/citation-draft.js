@@ -64,6 +64,28 @@ var NotableCitationDraft = {
     return matched[0];
   },
 
+  async lookupInbox(evidence, types, currentType) {
+    const titleKey = value => String(value || '').normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(' ') || '';
+    const titles = new Set([...(evidence.front_title_keys || evidence.title_keys), evidence.metadata_title_key]
+      .map(titleKey).filter(key => key.length >= 12));
+    if (!titles.size) return;
+    for (const [identifier, value] of [['DOI', evidence.doi], ['PMID', evidence.pmid]]) {
+      if (!value) continue;
+      try {
+        const result = await this.lookup(identifier + ': ' + value);
+        if (!titles.has(titleKey(result.title))) continue;
+        const document_type = types[currentType] === result.itemType ? currentType
+          : Object.keys(types).find(type => types[type] === result.itemType);
+        if (!document_type) continue;
+        const item = this.item(result.itemType, result, result.title);
+        const fields = this.fields(item);
+        if (!fields.creators.length) delete fields.creators;
+        return {identifier, title: result.title, document_type,
+          citation: {native: {item_type: result.itemType, fields, before: {}}}};
+      } catch (_) {} // Leave the local draft available if a provider cannot answer.
+    }
+  },
+
   applyLookup(item, result, type) {
     const previous = this.item(Zotero.ItemTypes.getName(item.itemTypeID), this.fields(item), '');
     const found = this.item(result.itemType, result, '');
@@ -95,7 +117,9 @@ var NotableCitationDraft = {
     const item = this.item(seed.item_type, {...seed.fields, ...previouslyEdited}, title);
     const window = ui.view;
     if (!window || window.closed || ui.stopped) return;
-    const args = {item, accepted: false, documentType, lookup: value => this.lookup(value),
+    const evidence = row.payload.citation_lookup;
+    const identifier = evidence?.doi || (evidence?.pmid ? 'PMID: ' + evidence.pmid : '');
+    const args = {item, accepted: false, documentType, identifier, lookup: value => this.lookup(value),
       applyLookup: (current, result, currentDocumentType) => {
         const types = ui.latest.citation_types || {};
         const documentType = types[currentDocumentType] === result.itemType ? currentDocumentType

@@ -67,7 +67,7 @@ TYPE_MAP = {"journal_article": "journalArticle", "preprint": "preprint", "confer
             "technical_report": "report", "white_paper": "report", "guideline_standard": "standard",
             "presentation_poster": "presentation", "letter_note": "letter", "patent": "patent",
             "patent_application": "patent", "web_or_other": "document", "unknown": "document"}
-PROPOSAL_REVISION = 3
+PROPOSAL_REVISION = 4
 CITATION_VENUE = {'journalArticle': 'publicationTitle', 'magazineArticle': 'publicationTitle', 'newspaperArticle': 'publicationTitle',
                   'preprint': 'repository', 'conferencePaper': 'proceedingsTitle', 'bookSection': 'bookTitle',
                   'book': 'publisher', 'thesis': 'university', 'report': 'institution', 'presentation': 'meetingName',
@@ -1125,7 +1125,13 @@ class Worker:
                     if metadata.get('key') else '\n'.join(details.get('creators') or [details.get('primary_creator', '')]),
                     'date': date or str(details.get('year') or ''), 'venue': venue or details.get('venue_or_publisher') or details.get('journal', ''),
                     'doi': details.get('identifier', {}).get('doi', ''), 'patent_number': details.get('patent_number') or details.get('identifier', {}).get('patent', '')}
+        citation_lookup = {}
+        if (path.suffix.lower() == '.pdf' and not metadata.get('key') and not details.get('is_supplementary_material')
+                and details['document_type'] not in {'patent', 'patent_application'}):
+            from .zotero_bulk import pdf_citation_evidence
+            citation_lookup = pdf_citation_evidence(path)
         return {"details": details, "filename": name, "title": details.get("title", path.stem), 'citation': citation,
+                'citation_lookup': citation_lookup,
                 "document_type": details["document_type"], "parent": metadata.get("key", ""),
                 'naming_evidence': {'source': basis, 'method': 'Naming template' if template else 'Smart naming',
                                     'checked_at': now()},
@@ -1172,7 +1178,7 @@ class Worker:
             if (root and not payload.get('details', {}).get('is_supplementary_material')
                     and not re.search(r'(?:^|[_ -])si$', path.stem, re.I)
                     and path.resolve().parent == Path(root).resolve()):
-                payload['intake_doi'] = intake_pdf_doi(path)
+                payload['intake_doi'] = intake_pdf_doi(path, payload.get('citation_lookup'))
         if old and old['status'] == 'pending' and old['digest'] == digest:
             previous = {key: old['payload'].get(key, '') for key in ('title', 'filename', 'document_type')}
             if any(payload.get(key, '') != previous[key] for key in previous):
@@ -1439,7 +1445,8 @@ class Worker:
                     if (previous and previous['digest'] == digest
                             and previous['payload'].get('proposal_revision') == PROPOSAL_REVISION
                             and previous['payload'].get('proposal_signature') == signature):
-                        proposal = {key: previous['payload'][key] for key in ('details', 'filename', 'title', 'document_type', 'parent')}
+                        proposal = {key: previous['payload'].get(key) for key in
+                                    ('details', 'filename', 'title', 'document_type', 'parent', 'citation', 'citation_lookup')}
                     else:
                         proposal = self._proposal(path, {"title": readable_name})
                     payload = {**proposal, "path": str(path), "source": "cloud", 'proposal_signature': signature,
@@ -3546,6 +3553,8 @@ class Worker:
             return generate_notebook(**params)
         if method == 'citation_draft':
             return self.citation_draft(**params)
+        if method == 'preview':
+            return self.preview(**params)
         if method == 'tag_context' and isinstance(params.get('notebook_tag'), str):
             return self.tag_context(**params)
         if method == 'maintenance' and params == {'action': 'names'}:

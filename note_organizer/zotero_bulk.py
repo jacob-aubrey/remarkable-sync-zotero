@@ -44,8 +44,8 @@ def doi_key(value):
     return normalize_doi(value).casefold()
 
 
-def intake_pdf_doi(path):
-    """Read only explicit document DOI evidence, leaving bibliography hits out."""
+def pdf_citation_evidence(path):
+    """Read explicitly labelled identifiers and title evidence from one PDF page."""
     import pymupdf
     from xml.etree import ElementTree
     from .sorting.metadata_lookup import extract_doi_candidates
@@ -56,9 +56,12 @@ def intake_pdf_doi(path):
                 return {}
             xml = pdf.get_xml_metadata()
             first = pdf[0].get_text()[:12000]
+            title = (pdf.metadata or {}).get('title', '')
     except (RuntimeError, OSError, ValueError):
         return {}
     metadata = set()
+    pmids = set()
+    pmid_pattern = re.compile(r'^\s*(?:PMID\s*:?\s*|https?://pubmed\.ncbi\.nlm\.nih\.gov/)([1-9]\d{0,9})\b', re.I)
     if xml and len(xml) <= 128_000 and '<!DOCTYPE' not in xml.upper():
         try:
             rdf = '{http://www.w3.org/1999/02/22-rdf-syntax-ns#}'
@@ -70,24 +73,51 @@ def intake_pdf_doi(path):
                         doi = doi_key(value)
                         if doi:
                             metadata.add(doi)
+                        if pmid := pmid_pattern.match(value or ''):
+                            pmids.add(pmid[1])
+                    elif tag.startswith('{http://prismstandard.org/namespaces/basic/') and tag.endswith('}pmid'):
+                        if re.fullmatch(r'[1-9]\d{0,9}', (value or '').strip()):
+                            pmids.add(value.strip())
         except ElementTree.ParseError:
             pass
-    front = re.split(r'^\s*(?:references|bibliography)\s*$', first, maxsplit=1, flags=re.I | re.M)[0]
+    front = re.split(r'^[ \t]*(?:references|bibliography)[ \t]*:?[ \t]*$', first, maxsplit=1, flags=re.I | re.M)[0]
     front = re.sub(r'^([ \t]*(?:doi\b[ \t]*[:=]?[ \t]*)?https?://(?:dx\.)?doi\.org/)[ \t]*\n[ \t]*(?=10\.\d{4,9}/)',
                    r'\1', front, flags=re.I | re.M)
     printed = {doi for line in front.splitlines()
                if re.match(r'^\s*(?:doi\b\s*[:=]?\s*(?=10\.|https?://)|https?://(?:dx\.)?doi\.org/)', line, re.I)
                for doi in extract_doi_candidates(line)}
     candidates = metadata | printed
-    if len(candidates) != 1:
+    pmids.update(match[1] for line in front.splitlines() if (match := pmid_pattern.match(line)))
+    evidence = {}
+    if len(candidates) == 1:
+        evidence.update(doi=next(iter(candidates)), source='metadata' if metadata else 'first-page')
+    if len(pmids) == 1:
+        evidence['pmid'] = next(iter(pmids))
+    if not evidence:
         return {}
-    evidence = {'doi': next(iter(candidates)), 'source': 'metadata' if metadata else 'first-page'}
-    if not metadata:
-        # Keep the printed heading independently of the filing title heuristic,
-        # which can include the adjacent author line in the proposed title.
-        heading = [line.strip() for line in first.splitlines() if line.strip()][:3]
-        evidence['title_keys'] = [title_key(' '.join(heading[:i])) for i in range(1, len(heading) + 1)]
+    # Keep the printed heading independently of the filing title heuristic,
+    # which can include the adjacent author line in the proposed title.
+    heading = [line.strip() for line in first.splitlines() if line.strip()][:3]
+    evidence['title_keys'] = [title_key(' '.join(heading[:i])) for i in range(1, len(heading) + 1)]
+    title_block = re.split(r'^[ \t]*(?:abstract|keywords|introduction)\b', front, maxsplit=1, flags=re.I | re.M)[0]
+    lines = [line.strip() for line in title_block.splitlines() if line.strip()][:10]
+    evidence['front_title_keys'] = list(dict.fromkeys(
+        title_key(' '.join(lines[start:end]))
+        for start in range(len(lines)) for end in range(start + 1, min(len(lines), start + 3) + 1)))
+    if title:
+        evidence['metadata_title_key'] = title_key(title)
     return evidence
+
+
+def intake_pdf_doi(path, evidence=None):
+    """Use only DOI evidence for matching a download to a Zotero reference."""
+    evidence = pdf_citation_evidence(path) if evidence is None else evidence
+    if not evidence.get('doi'):
+        return {}
+    match = {key: evidence[key] for key in ('doi', 'source')}
+    if match['source'] == 'first-page':
+        match['title_keys'] = evidence['title_keys']
+    return match
 
 
 def references_by_doi(parents):

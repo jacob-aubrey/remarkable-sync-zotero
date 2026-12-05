@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from note_organizer.zotero_bulk import intake_pdf_doi
+from note_organizer.zotero_bulk import intake_pdf_doi, pdf_citation_evidence
 from note_organizer.zotero_pilot import PilotError
 from tests import test_zotero_worker as worker_tests
 
@@ -64,6 +64,24 @@ class LocalIntakeTests(unittest.TestCase):
                 patch('note_organizer.zotero_worker.Bridge.run', autospec=True, side_effect=sync_papers):
             self.worker.sync()
         self.assertTrue(path.is_file())
+
+    def test_automatic_citation_evidence_uses_explicit_identifiers_and_a_front_title(self):
+        inbox = self.root / 'ToSort'
+        inbox.mkdir()
+        self.worker.config['inbox'] = str(inbox)
+        path = inbox / 'Download.pdf'
+        write_intake_pdf(path, 'Volume 29\nJournal heading\nA Research Paper with a Wrapped\nArticle Title\n'
+                         'PMID: 29887183\nAbstract\nReferences:\nPMID: 12345678\nDOI: 10.1000/cited')
+        with patch.object(self.worker.review, 'observe_ready', return_value=True):
+            payload = self.worker.scan_inbox()['reviews'][0]['payload']
+        evidence = payload['citation_lookup']
+        self.assertEqual(evidence['pmid'], '29887183')
+        self.assertIn('a research paper with a wrapped article title', evidence['front_title_keys'])
+        self.assertNotIn('doi', evidence)
+        self.assertFalse(payload['intake_doi'], 'A PMID lookup must not be treated as a DOI match')
+
+        write_intake_pdf(path, 'A Research Paper\nPMID: 12345678\nPMID: 29887183')
+        self.assertEqual(pdf_citation_evidence(path), {})
 
     def test_tosort_doi_suggestion_revalidates_and_attaches_exact_copy(self):
         inbox = self.root / 'ToSort'

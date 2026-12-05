@@ -21,7 +21,7 @@ In **Tags**, type to narrow the list of tag names, then select tags to filter re
 
 Inbox filing starts new papers with a removable `unread` tag alongside their keywords. In Zotero, right-click a paper or PDF and choose **Mark as read** or **Mark as unread** to switch its tag. Filter by reading status in **Linked papers**, or select the `read` or `unread` tag in Zotero.
 
-If Inbox misidentifies a paper or misses citation fields, open **Citation details…**, paste its DOI or PMID, and choose **Look up citation**. Check the returned title, creators, and journal before choosing **Use citation**. For a new reference, lookup can also correct the document type and refresh the suggested filename. An existing Zotero reference keeps its item type. Filing saves the reviewed draft when you approve it.
+For PDFs that need a new Zotero reference, Inbox looks up a DOI or PMID found in the file’s metadata or first page. When the citation’s title matches the PDF, Inbox fills the citation, document type, and suggested filename. If citation fields are missing or incorrect, open **Citation details…**, enter a DOI or PMID, and choose **Look up citation**. Review the citation before approving filing.
 
 Select one tag and choose **Generate Word notebook…** to save a snapshot of its PDF annotations. Paper tags include the matching papers’ annotations, and page tags include the tagged pages. You can also right-click a collection in Zotero and choose **reMarkable Sync → Generate Word notebook…**, with the option to include subcollections. The export uses the Reading layout and links back to the relevant pages in Zotero. The Windows helper already bundles the MIT-licensed [python-docx](https://github.com/python-openxml/python-docx) writer.
 

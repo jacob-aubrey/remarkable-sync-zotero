@@ -33,6 +33,7 @@ var NotableUI = {
     }}, ['collection', 'item', 'collection-item', 'item-tag', 'tag', 'trash', 'setting'], this.id);
     this.statePath = PathUtils.join(Zotero.Profile.dir, 'notable');
     await IOUtils.makeDirectory(this.statePath, {ignoreExisting: true});
+    await this.loadInboxCitations();
     this.folderRecents = {};
     try {
       const recent = JSON.parse(await IOUtils.readUTF8(PathUtils.join(this.statePath, 'folder-recents.json')));
@@ -888,9 +889,78 @@ var NotableUI = {
     clearTimeout(this.inboxTimer);
     if (this.stopped) return;
     this.inboxTimer = setTimeout(async () => {
+      this.prepareInboxCitation().catch(() => {});
       try { await this.checkInbox(); }
       finally { this.scheduleInbox(); }
     }, 3000);
+  },
+  async loadInboxCitations() {
+    this.inboxCitations = new Map();
+    this.inboxCitationAttempts = new Set();
+    try {
+      const saved = JSON.parse(await IOUtils.readUTF8(PathUtils.join(this.statePath, 'inbox-citations.json')));
+      for (const [key, value] of saved.slice(-256)) {
+        if (typeof key === 'string' && typeof value?.title === 'string' && typeof value.document_type === 'string'
+            && value.citation?.native?.fields && ['DOI', 'PMID'].includes(value.identifier)) {
+          this.inboxCitations.set(key, value);
+        }
+      }
+    } catch (_) {} // A missing or damaged cache cannot prevent Inbox from opening.
+  },
+  inboxCitationKey(row) {
+    const evidence = row.payload.citation_lookup;
+    if (row.status !== 'pending' || !['inbox', 'zotero', 'cloud'].includes(row.kind)
+        || row.payload.parent || row.payload.matches?.length || row.payload.local_recheck_error
+        || row.payload.details?.is_supplementary_material
+        || /(?:^|[_ -])si\.pdf$/i.test(row.payload.filename || '')
+        || !(evidence?.doi || evidence?.pmid)
+        || (!evidence.title_keys?.length && !evidence.metadata_title_key)) return null;
+    return JSON.stringify([this.filingConnection(), row.id, row.digest, this.latest.config.templates,
+      evidence.doi, evidence.pmid, evidence.front_title_keys || evidence.title_keys, evidence.metadata_title_key]);
+  },
+  async prepareInboxCitation() {
+    if (!this.inboxCitations || this.stopped || this.inboxCitationBusy || this.citationDialogOpen
+        || !this.latest?.citation_types) return;
+    const queued = this.queuedReviewIds();
+    const rows = this.latest.reviews || [];
+    const existing = new Set(rows.filter(row => row.kind === 'reference').map(row => row.intake_pdf?.id));
+    const candidates = new Map();
+    for (const row of rows) {
+      const key = this.inboxCitationKey(row);
+      if (key && !queued.has(row.id) && !existing.has(row.id)) candidates.set(key, row);
+    }
+    for (const key of this.inboxCitationAttempts) {
+      if (!candidates.has(key)) this.inboxCitationAttempts.delete(key);
+    }
+    const job = [...candidates].find(([key, row]) => {
+      if (this.inboxCitations.has(key) || this.inboxCitationAttempts.has(key)) return false;
+      const draft = this.reviewDrafts.get(row.id);
+      return draft?.digest !== row.digest || (!draft.citation_edited && !Object.keys(draft.citation || {}).length);
+    });
+    if (!job || Zotero.HTTP.browserIsOffline()) return;
+    const [key, row] = job;
+    this.inboxCitationBusy = true;
+    this.inboxCitationAttempts.add(key);
+    try {
+      const result = await NotableCitationDraft.lookupInbox(row.payload.citation_lookup, this.latest.citation_types, row.payload.document_type);
+      if (!result || this.stopped) return;
+      try {
+        const preview = await this.readLocalReply('--local-check', {method: 'preview', params: {identity: row.id,
+          title: result.title, document_type: result.document_type, citation: result.citation}});
+        if (preview.filename) result.filename = preview.filename;
+      } catch (_) {} // An unavailable filename preview must not discard the citation.
+      const current = this.latest.reviews?.find(item => item.id === row.id);
+      if (this.stopped || !current || this.inboxCitationKey(current) !== key || this.queuedReviewIds().has(row.id)
+          || this.latest.reviews.some(item => item.kind === 'reference' && item.intake_pdf?.id === row.id)) return;
+      this.inboxCitations.set(key, result);
+      if (this.inboxCitations.size > 256) this.inboxCitations.delete(this.inboxCitations.keys().next().value);
+      if (['inbox', 'review'].includes(this.tab) && this.renderedReviewId === row.id && this.view && !this.view.closed) {
+        if (this.acquiringPDF || this.citationDialogOpen || this.view.document.querySelector?.('dialog[open]')) this.inboxRenderPending = true;
+        else this.render();
+      }
+      const path = PathUtils.join(this.statePath, 'inbox-citations.json');
+      await IOUtils.writeUTF8(path, JSON.stringify([...this.inboxCitations]), {tmpPath: path + '.tmp'});
+    } finally { this.inboxCitationBusy = false; }
   },
   async checkInbox() {
     const background = this.canCheckDuringSync();
@@ -4343,6 +4413,12 @@ var NotableUI = {
     const filing = this.el('div', '', filingOptions, {class: 'review-form'});
     const savedDraft = this.reviewDrafts.get(row.id);
     const draft = savedDraft?.digest === row.digest ? savedDraft : {};
+    let citationEdited = !!draft.citation_edited || !!Object.keys(draft.citation || {}).length;
+    const automatic = queue === 'inbox' && !citationEdited && this.inboxCitations?.get(this.inboxCitationKey(row));
+    const proposal = automatic ? {...row.payload, title: automatic.title, document_type: automatic.document_type,
+      filename: draft.edited_fields?.some(field => ['title', 'document_type'].includes(field))
+        ? row.payload.filename : automatic.filename || row.payload.filename} : row.payload;
+    const suggested = {payload: proposal};
     const editedFields = new Set(draft.edited_fields || []);
     for (const field of ['title', 'filename', 'document_type']) {
       const baseline = draft.proposal_baseline?.[field] ?? row.payload.previous_proposal?.[field];
@@ -4365,32 +4441,34 @@ var NotableUI = {
       reset.dataset.browse = 'true';
     }
     if (row.payload.local_recheck_error) this.el('p', row.payload.local_recheck_error, filing, {class: 'message error', role: 'alert'});
-    const title = this.field('Title', filing, this.reviewProposalValue(row, draft, 'title'), 'input', {wrap: true});
+    const title = this.field('Title', filing, this.reviewProposalValue(suggested, draft, 'title'), 'input', {wrap: true});
     const isSupplement = row.payload.details?.is_supplementary_material || /(?:^|[_ -])si(?:\.pdf)?$/i.test(row.payload.filename || '');
     const type = this.select('Document type', filing, [...Object.entries(this.latest.types), ['supporting_information', 'Supporting Information']],
-      draft.document_type !== undefined ? this.reviewProposalValue(row, draft, 'document_type') : (isSupplement ? 'supporting_information' : row.payload.document_type));
+      draft.document_type !== undefined ? this.reviewProposalValue(suggested, draft, 'document_type') : (isSupplement ? 'supporting_information' : proposal.document_type));
     const main = this.supportingInformationPicker(detail, draft);
     const updateSupplement = () => {
       main.panel.hidden = type.value !== 'supporting_information';
       if (!main.panel.hidden && !main.loaded) { main.loaded = true; main.load(); }
     };
     type.addEventListener('change', updateSupplement); updateSupplement();
-    const filename = this.field('Proposed filename', filing, this.reviewProposalValue(row, draft, 'filename'));
+    const filename = this.field('Proposed filename', filing, this.reviewProposalValue(suggested, draft, 'filename'));
     let generatedFilename = !!draft.generated_filename, needsFilenamePreview = !!draft.filename_needs_refresh, previewSerial = 0, pendingPreview;
     const editedCitation = {...draft.citation};
     const citationParent = () => row.payload.parent || (row.kind === 'cloud'
       ? row.payload.matches?.find(item => item.key === match?.value)?.parent : '') || '';
     let editedCitationParent = draft.citation_parent ?? (row.payload.parent || '');
+    const citationChoice = () => !citationEdited && automatic ? automatic.citation : editedCitation;
     const citationEdits = () => {
       if (type.value === 'supporting_information') return {};
-      if (editedCitation.native) {
+      const citation = citationChoice();
+      if (citation.native) {
         const parent = citationParent();
         if (editedCitationParent !== parent) throw Error('Reopen Citation details to review the citation for the selected Zotero reference.');
         const itemType = this.latest.citation_types?.[type.value];
         return {native: !parent && itemType
-          ? NotableCitationDraft.retarget(editedCitation.native, itemType) : editedCitation.native};
+          ? NotableCitationDraft.retarget(citation.native, itemType) : citation.native};
       }
-      return Object.fromEntries(Object.entries(editedCitation).filter(([key]) => key !== 'patent_number' || type.value.startsWith('patent')));
+      return Object.fromEntries(Object.entries(citation).filter(([key]) => key !== 'patent_number' || type.value.startsWith('patent')));
     };
     const requestFilename = () => {
       const serial = ++previewSerial, previous = filename.value;
@@ -4404,7 +4482,7 @@ var NotableUI = {
       }).finally(() => { if (serial === previewSerial) pendingPreview = null; });
       return pendingPreview;
     };
-    if (row.payload.naming_evidence) {
+    if (row.payload.naming_evidence && !automatic?.filename) {
       const evidence = row.payload.naming_evidence;
       this.el('p', `${evidence.source} · ${evidence.method} · Checked ${new Date(evidence.checked_at).toLocaleString()}`, filing, {class: 'hint'});
     }
@@ -4428,13 +4506,16 @@ var NotableUI = {
       draft.match ?? (row.payload.matches.length === 1 ? row.payload.matches[0].key : ''), {details: option => {const match = row.payload.matches.find(value => value.key === option.value); return match?.filename || match?.name || '';}});
     if (match) this.el('p', 'Using the existing copy keeps its notes. Your approval can update its name and folder.', filing, {class: 'hint'});
     if (queue === 'inbox') {
+      if (automatic) this.el('p', 'Citation filled from ' + automatic.identifier + ' lookup.', filing, {class: 'hint'});
       const edit = this.button('Citation details…', filing, async () => {
         edit.disabled = true;
+        this.citationDialogOpen = true;
         try {
           const parent = citationParent();
-          const prior = editedCitationParent === parent ? editedCitation.native : null;
+          const prior = editedCitationParent === parent ? citationChoice().native : null;
           const result = await NotableCitationDraft.edit(this, row, type.value, title.value, prior, parent);
           if (!result) return;
+          citationEdited = true;
           editedCitationParent = parent;
           for (const key of Object.keys(editedCitation)) delete editedCitation[key];
           if (result.patch) editedCitation.native = result.patch;
@@ -4453,6 +4534,7 @@ var NotableUI = {
           }
           saveDraft();
         } finally {
+          this.citationDialogOpen = false;
           edit.disabled = false;
           if (this.inboxRenderPending && !this.view?.closed) this.render();
         }
@@ -4530,8 +4612,9 @@ var NotableUI = {
     }
     approve.dataset.invalid = String(!!row.payload.local_recheck_error || this.reviewNeedsUpgrade(row));
     const saveDraft = () => this.reviewDrafts.set(row.id, {digest: row.digest, review_token: draft.review_token ?? row.payload.review_token, title: title.value, document_type: type.value, filename: filename.value,
-      proposal_baseline: {title: row.payload.title, filename: row.payload.filename, document_type: row.payload.document_type}, edited_fields: [...editedFields],
-      generated_filename: generatedFilename, filename_needs_refresh: needsFilenamePreview, citation: {...editedCitation}, citation_parent: editedCitationParent,
+      proposal_baseline: {title: proposal.title, filename: proposal.filename, document_type: proposal.document_type}, edited_fields: [...editedFields],
+      generated_filename: generatedFilename, filename_needs_refresh: needsFilenamePreview, citation: {...editedCitation},
+      citation_parent: editedCitationParent, citation_edited: citationEdited,
       tags: [...paperTags.tags], tag_input: paperTags.input.value, tag_defaults: [...tagDefaults],
       collection: home.value, research: Array.from(research.selectedOptions, o => o.value), match: match?.value || '',
       main_reference: main.select.value, main_query: main.query.value});

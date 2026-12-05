@@ -1,8 +1,8 @@
 .folder-chooser { min-width: 0; margin: 20px 0; }
 .folder-chooser-label { display: block; margin-bottom: 10px; font-weight: 600; }
-.folder-chooser-compact { display: flex; align-items: flex-start; gap: 16px; min-width: 0; }
+.folder-chooser-compact { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
 .folder-chooser-compact > button { flex: 0 0 auto; }
-.folder-chooser-summary { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.folder-chooser-summary { flex: 0 1 auto; min-width: 0; max-width: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
 .folder-chooser-selected { display: block; padding: 8px 0; overflow-wrap: anywhere; }
 .folder-chooser-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding-inline-start: 9px; border: 1px solid GrayText; border-radius: 6px; overflow-wrap: anywhere; }
 .folder-chooser-chip > button { padding: 4px 8px; border: 0; }
@@ -38,5 +38,5 @@
 .folder-create input, .folder-create select { box-sizing: border-box; width: 100%; min-width: 0; }
 .folder-create .actions, .folder-create .action-row { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
 .folder-create > button { margin-inline-end: 8px; margin-block-start: 12px; }
-@media (max-width: 480px) { .folder-chooser-dialog { padding: 14px; } .folder-chooser-compact { flex-wrap: wrap; } .folder-chooser-summary { flex-basis: 100%; } }
+@media (max-width: 480px) { .folder-chooser-dialog { padding: 14px; } }
 @media (max-height: 540px) { .folder-chooser-dialog, .folder-create { padding: 14px; } .folder-chooser-tree { max-height: 34vh; min-height: 80px; } }

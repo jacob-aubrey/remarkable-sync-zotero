@@ -30,13 +30,13 @@ async function main() {
     creators: [{creatorType: 'author', firstName: 'Ana', lastName: 'Reader'}]};
   let returned = [article];
   class Search {
-    setIdentifier(id) { requests.push(JSON.parse(JSON.stringify(id))); }
+    setIdentifier(id) { this.identifier = id; requests.push(JSON.parse(JSON.stringify(id))); }
     async getTranslators() { return ['fixture-translator']; }
     setTranslator(ids) { assert.deepEqual(ids, ['fixture-translator']); }
     async translate(options) {
       assert.equal(options.libraryID, false);
       assert.equal(options.saveAttachments, false);
-      return returned;
+      return typeof returned === 'function' ? returned(this.identifier) : returned;
     }
   }
   const context = vm.createContext({Zotero: {Item, Translate: {Search}, Libraries: {userLibraryID: 1},
@@ -79,6 +79,48 @@ async function main() {
   assert.equal(existing.patch.before.volume, '7');
   assert.equal(existing.patch.fields.volume, '42');
   assert.equal(parent.getField('volume'), '7', 'Lookup must leave the current Zotero item untouched');
-  console.log('PASS: exact DOI and PMID lookup, unsaved metadata, draft type correction, and existing reference evidence');
+
+  const evidence = {doi: '10.1234/example', pmid: '12345678', title_keys: ['published article']};
+  returned = id => [id.DOI ? {...article, title: 'An unrelated cited article'} : article];
+  const automatic = await draft.lookupInbox(evidence, ui.latest.citation_types, 'unknown');
+  assert.equal(automatic.identifier, 'PMID', 'Try the other identifier when the first resolves to a different title');
+  assert.equal(automatic.citation.native.fields.volume, '42');
+  await assert.rejects(draft.lookup('10.9999/unrelated'), /couldn’t verify/);
+  assert.equal(await draft.lookupInbox({...evidence, title_keys: ['Another paper title']}, ui.latest.citation_types), undefined);
+
+  let persisted, previewCount = 0;
+  context.Zotero.HTTP = {browserIsOffline: () => false};
+  context.PathUtils = {join: (...parts) => parts.join('/')};
+  context.IOUtils = {readUTF8: async () => persisted, writeUTF8: async (_path, text) => { persisted = text; }};
+  vm.runInContext(fs.readFileSync('zotero-support/ui.js', 'utf8'), context);
+  const controller = context.NotableUI;
+  controller.statePath = 'fixture';
+  controller.latest = {...ui.latest, config: {zotero_root: 'ROOT', tablet_root: 'TABLET'}, reviews: [{
+    id: 'paper', digest: 'first', kind: 'inbox', status: 'pending',
+    payload: {title: 'Published article', document_type: 'unknown', citation_lookup: evidence},
+  }]};
+  controller.readLocalReply = async (_mode, request) => {
+    previewCount++;
+    assert.equal(request.method, 'preview');
+    assert.equal(request.params.citation.native.fields.volume, '42');
+    return {filename: 'Reader_2025.pdf'};
+  };
+  await controller.loadInboxCitations();
+  const candidate = controller.latest.reviews[0];
+  await Promise.all([controller.prepareInboxCitation(), controller.prepareInboxCitation()]);
+  assert.equal(candidate.payload.document_type, 'unknown', 'Lookup does not change the underlying review or approval evidence');
+  assert.equal(previewCount, 1, 'Repeated Inbox checks share one lookup');
+  assert.equal(controller.inboxCitations.get(controller.inboxCitationKey(candidate)).filename, 'Reader_2025.pdf');
+  await controller.loadInboxCitations();
+  await controller.prepareInboxCitation();
+  assert.equal(previewCount, 1, 'A cached suggestion survives restart');
+  const changed = {...candidate, digest: 'second'};
+  assert.equal(controller.inboxCitations.get(controller.inboxCitationKey(changed)), undefined, 'A changed PDF cannot reuse a suggestion');
+  controller.latest.reviews = [changed];
+  controller.reviewDrafts.set(candidate.id, {digest: changed.digest, citation_edited: true});
+  await controller.prepareInboxCitation();
+  assert.equal(previewCount, 1, 'A manual citation takes priority');
+  assert.equal(controller.inboxCitationKey({...changed, payload: {...changed.payload, parent: 'PARENT23'}}), null);
+  console.log('PASS: DOI and PMID lookup, title matching, cached Inbox drafts, manual edits, and existing references');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
