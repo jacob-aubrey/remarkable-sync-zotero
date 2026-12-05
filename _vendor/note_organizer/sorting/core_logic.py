@@ -856,9 +856,9 @@ def infer_document_type(text: str) -> str:
         (r"\b(technical report|report no\.?|report number)\b", "technical_report"),
         (r"\bwhite paper\b", "white_paper"),
         (r"\b(guideline|standard)\b", "guideline_standard"),
-        (r"\b(poster presentation|conference poster|slide deck|presentation)\b", "presentation_poster"),
+        (r"(?m)^[ \t]*(?:(?:poster presentation|conference poster|slide deck|powerpoint presentation|oral presentation)\b|presentation[ \t]*(?=[:\r\n]|$))", "presentation_poster"),
         (r"\b(book chapter|chapter \d+)\b", "book_chapter"),
-        (r"\b(letter to (the )?editor|correspondence|editorial note)\b", "letter_note"),
+        (r"\b(letter to (the )?editor|editorial note)\b", "letter_note"),
     )
     for pattern, document_type in rules:
         if re.search(pattern, sample):
@@ -867,6 +867,16 @@ def infer_document_type(text: str) -> str:
         return "journal_article"
     if re.search(r"\b(abstract|keywords|doi)\b", sample) and re.search(r"\b(journal|volume|issue)\b", sample):
         return "journal_article"
+    # Accepted manuscripts can lack a journal masthead and DOI. Use the
+    # title-page correspondence and manuscript sections as local evidence.
+    if (re.search(r"(?m)^[ \t]*(?:address correspondence to|correspondence to|corresponding author|short title|running title)[ \t]*:", sample)
+            and re.search(r"(?m)^[ \t]*abstract[ \t]*(?=:|$)", sample)
+            and re.search(r"(?m)^[ \t]*introduction[ \t]*:?[ \t]*$", sample)
+            and re.search(r"(?m)^[ \t]*(?:materials and methods|methods)[ \t]*:?[ \t]*$", sample)
+            and re.search(r"(?m)^[ \t]*results[ \t]*(?=:|$)", sample)):
+        return "journal_article"
+    if re.search(r"(?m)^[ \t]*correspondence[ \t]*$", sample):
+        return "letter_note"
     return "unknown"
 
 

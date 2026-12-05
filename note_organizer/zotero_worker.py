@@ -67,6 +67,7 @@ TYPE_MAP = {"journal_article": "journalArticle", "preprint": "preprint", "confer
             "technical_report": "report", "white_paper": "report", "guideline_standard": "standard",
             "presentation_poster": "presentation", "letter_note": "letter", "patent": "patent",
             "patent_application": "patent", "web_or_other": "document", "unknown": "document"}
+PROPOSAL_REVISION = 3
 CITATION_VENUE = {'journalArticle': 'publicationTitle', 'magazineArticle': 'publicationTitle', 'newspaperArticle': 'publicationTitle',
                   'preprint': 'repository', 'conferencePaper': 'proceedingsTitle', 'bookSection': 'bookTitle',
                   'book': 'publisher', 'thesis': 'university', 'report': 'institution', 'presentation': 'meetingName',
@@ -1150,7 +1151,8 @@ class Worker:
         intake_pdf = kind == 'inbox' and path.suffix.lower() == '.pdf'
         signature = citation_signature(metadata)
         same_pending_source = (old and old['status'] == 'pending'
-            and old['payload'].get('proposal_revision') == 2 and (kind == 'inbox' or review_guidance_ready(old['payload']))
+            and old['payload'].get('proposal_revision') == PROPOSAL_REVISION
+            and (kind == 'inbox' or review_guidance_ready(old['payload']))
             and old['payload'].get('metadata_signature') == signature
             and old['payload'].get('naming_signature') == self._naming_signature()
             and old['payload'].get('parent', '') == (metadata or {}).get('key', '')
@@ -1161,7 +1163,7 @@ class Worker:
         if old and old['digest'] == digest and (old['status'] in {'approved', 'applying', 'ignored', 'attached'} or same_pending_source):
             return  # Do not re-extract every paper on every timer tick.
         payload = {**self._proposal(path, metadata), "path": str(path), "source": kind, "metadata_signature": signature,
-                   'proposal_revision': 2,
+                   'proposal_revision': PROPOSAL_REVISION,
                    'source_collections': (metadata or {}).get('collections', []) if kind == 'zotero' else [], **extra}
         if intake_pdf:
             payload['intake_doi_version'] = INTAKE_DOI_VERSION
@@ -1434,11 +1436,14 @@ class Worker:
                     if item.name == digest and previous and previous['payload'].get('title') != digest:
                         readable_name = previous['payload'].get('title') or item.name
                     signature = fingerprint({'name': readable_name, 'templates': self.config.get('templates', {}), 'filename_policy': 2})
-                    if previous and previous['digest'] == digest and previous['payload'].get('proposal_signature') == signature:
+                    if (previous and previous['digest'] == digest
+                            and previous['payload'].get('proposal_revision') == PROPOSAL_REVISION
+                            and previous['payload'].get('proposal_signature') == signature):
                         proposal = {key: previous['payload'][key] for key in ('details', 'filename', 'title', 'document_type', 'parent')}
                     else:
                         proposal = self._proposal(path, {"title": readable_name})
-                    payload = {**proposal, "path": str(path), "source": "cloud", 'proposal_signature': signature, 'proposal_revision': 2,
+                    payload = {**proposal, "path": str(path), "source": "cloud", 'proposal_signature': signature,
+                               'proposal_revision': PROPOSAL_REVISION,
                                "cloud": item.id, "cloud_hash": item.hash, "tablet_parent": item.parent}
                     # Byte-identical originals are strong match candidates. Titles
                     # and DOI alone never trigger annotation overlay or adoption.
@@ -1823,7 +1828,10 @@ class Worker:
                     metadata_changed = (row['kind'] == 'zotero' and (
                         payload.get('metadata_signature') != citation_signature(metadata)
                         or payload.get('parent', '') != metadata.get('key', '')))
-                    if upgrading or retrying_source or digest != row['digest'] or metadata_changed or str(path) != row['payload'].get('path') or payload.get('proposal_revision') != 2 or payload.get('naming_signature') != self._naming_signature():
+                    if (upgrading or retrying_source or digest != row['digest'] or metadata_changed
+                            or str(path) != row['payload'].get('path')
+                            or payload.get('proposal_revision') != PROPOSAL_REVISION
+                            or payload.get('naming_signature') != self._naming_signature()):
                         # Re-extract only affected proposals. Current native
                         # metadata is authoritative, never parsed from a name.
                         proposal_metadata = metadata if row['kind'] == 'zotero' else ({'title': payload.get('title', '')} if row['kind'] == 'cloud' else None)
@@ -1834,7 +1842,7 @@ class Worker:
                             previous = {key: payload.get(key, '') for key in ('title', 'filename', 'document_type')}
                             if any(proposal.get(key, '') != previous[key] for key in previous):
                                 payload['previous_proposal'] = previous
-                        payload.update(proposal, path=str(path), proposal_revision=2)
+                        payload.update(proposal, path=str(path), proposal_revision=PROPOSAL_REVISION)
                         if row['kind'] == 'zotero':
                             payload.update(metadata_signature=citation_signature(metadata),
                                            source_collections=metadata.get('collections', []))

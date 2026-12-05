@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 import pymupdf
 
-from note_organizer.zotero_worker import Worker
+from note_organizer.sorting.core_logic import infer_document_type
+from note_organizer.zotero_worker import PROPOSAL_REVISION, Worker
 
 
 class NamingTests(unittest.TestCase):
@@ -95,6 +96,36 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(changed['payload']['filename'], '2026_Pourbaghi.pdf')
         self.assertEqual(changed['payload']['previous_proposal'], {key: row['payload'][key] for key in ('title', 'filename', 'document_type')})
         self.assertEqual(changed['digest'], row['digest'])
+
+    def test_recheck_reclassifies_an_accepted_manuscript_with_a_meeting_note(self):
+        from tests.test_zotero_worker import ReviewZotero
+        self.worker.zotero_factory = lambda: ReviewZotero(self.root)
+        self.path = self.root / 'Accepted manuscript.pdf'
+        text = ('A research manuscript with no journal masthead or DOI\n'
+                'Address correspondence to: Alex Reader\n'
+                'Meeting presentation: This research has been submitted to the annual meeting.\n'
+                'ABSTRACT\nPurpose: Test the proposed classification.\n'
+                'Materials and methods: Compare heading patterns.\nResults: The patterns differed.\n'
+                'INTRODUCTION\nBackground for this manuscript.\nMATERIALS AND METHODS\nA synthetic fixture.')
+        with pymupdf.open() as document:
+            document.new_page().insert_text((50, 50), text)
+            document.save(self.path)
+        self.assertEqual(infer_document_type('Conference poster: Experimental results\nAbstract: Poster text.'),
+                         'presentation_poster')
+        self.assertEqual(infer_document_type('A meeting presentation is discussed here.'), 'unknown')
+        self.assertEqual(infer_document_type('Correspondence\nA reply to an earlier article.'), 'letter_note')
+        with patch.object(self.worker, '_proposal', return_value={
+                'title': 'A research manuscript', 'filename': 'Old proposal.pdf', 'document_type': 'presentation_poster',
+                'proposal_revision': 2, 'details': {}}), patch('note_organizer.zotero_worker.PROPOSAL_REVISION', 2):
+            old = self.offer()
+
+        self.worker.recheck_review()
+        refreshed = self.worker.review.row(old['id'])
+        self.assertEqual(refreshed['payload']['document_type'], 'journal_article')
+        self.assertEqual(refreshed['payload']['proposal_revision'], PROPOSAL_REVISION)
+        self.assertEqual(refreshed['payload']['previous_proposal']['document_type'], 'presentation_poster')
+        self.assertEqual(refreshed['digest'], old['digest'])
+        self.assertNotEqual(refreshed['payload']['review_token'], old['payload']['review_token'])
 
     def test_useful_embedded_title_is_retained(self):
         with pymupdf.open(self.path) as document:

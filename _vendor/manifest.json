@@ -31,7 +31,7 @@
     "_vendor/note_organizer/search_index.py": "b721c641e34f6ac0524b71d7489ec16a25bfc2344acfaac878ac09f3fa1b7504",
     "_vendor/note_organizer/service.py": "1a1a9a100f4650b264a20f7f3e6596193ae0819e3999ac0dc05bd7ee6a5c6181",
     "_vendor/note_organizer/sorting/__init__.py": "784ef9a8f9a7366d879ecd8b21d5c97eb173de5dfe17256a423a5dd8f873ca4c",
-    "_vendor/note_organizer/sorting/core_logic.py": "d7b9bc67cb06f50e69ed1a4f7ff6ada78f553f69b41817b39908f022ac957c2f",
+    "_vendor/note_organizer/sorting/core_logic.py": "c9c5b4bfb91bc5cb1baf0387084d72e475f9c60326e37970059fe7ab57eab99a",
     "_vendor/note_organizer/sorting/document_types.py": "221213872a8113e6602c528360d60031646828dcb90c6c2d9a59e20ceb12b3dc",
     "_vendor/note_organizer/sorting/key_protection.py": "c813cd77910c2eb77fb003b1f59c1bd6cdadc0f49cd39a6d4da3603e6cb3c6ad",
     "_vendor/note_organizer/sorting/metadata_lookup.py": "179274b83761da092c54b1535968174bd029f26d4d1045ad07db0e5accb7de76",
