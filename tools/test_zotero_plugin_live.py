@@ -392,6 +392,34 @@ async function startup({rootURI}) {
             newDialog.document.getElementById('citation-cancel').click();
             await wait(() => !ui.citationDialogOpen, 'Cancel did not close the draft');
             if (ui.reviewDrafts.get(command.newReview.id)?.citation?.native) throw Error('Cancel saved a citation draft');
+
+            // A lookup swaps two unsaved items with the same (empty) Zotero
+            // ID. Check the rendered fields as well as the draft underneath.
+            const OriginalSearch = Zotero.Translate.Search;
+            Zotero.Translate.Search = class {
+              setIdentifier() {}
+              async getTranslators() { return ['fixture']; }
+              setTranslator() {}
+              async translate() {
+                return [{itemType: 'journalArticle', title: 'Looked-up article', DOI: '10.1234/fixture',
+                  publicationTitle: 'Looked-up journal', volume: '29', issue: '8', pages: '1194–1202.e1',
+                  creators: [{creatorType: 'author', firstName: 'Ana', lastName: 'Reader'}]}];
+              }
+            };
+            try {
+              const lookupDialog = await open();
+              const lookupDoc = lookupDialog.document;
+              lookupDoc.getElementById('citation-identifier').value = '10.1234/fixture';
+              lookupDoc.getElementById('citation-look-up').click();
+              const field = name => lookupDoc.querySelector(`info-box editable-text[fieldname="${name}"]`)?.value;
+              await wait(() => field('DOI') === '10.1234/fixture' && field('publicationTitle') === 'Looked-up journal'
+                && field('volume') === '29' && field('issue') === '8' && field('pages') === '1194–1202.e1'
+                && [...lookupDoc.querySelectorAll('info-box .creator-type-value editable-text')].some(input => input.value === 'Ana'),
+                () => 'Lookup did not update the visible citation fields. ' + lookupDoc.getElementById('citation-lookup-status').textContent);
+              lookupDoc.getElementById('citation-apply').click();
+              await wait(() => ui.reviewDrafts.get(command.newReview.id)?.citation?.native?.fields.DOI === '10.1234/fixture',
+                'Use citation did not retain the visible DOI in the filing draft');
+            } finally { Zotero.Translate.Search = OriginalSearch; }
             response.workflow = {attachment: pdf.key, citation: ui.reviewDrafts.get(row.id).citation};
           } else if (command.action === 'sync_column_and_keyword_recheck') {
             await ui.refresh();
@@ -2177,6 +2205,7 @@ def notebook_and_citation_checks(root, checked):
     checked('native_tag_right_click_exports_the_clicked_tag_to_Word')
     checked('item_Tags_pane_and_reader_annotation_tag_contexts_offer_notebooks')
     checked('freehand_highlighter_figure_outline_imports_as_a_native_image_note_and_exports_its_screenshot')
+    checked('citation_lookup_updates_visible_fields_and_the_unsaved_Inbox_draft')
     checked('Inbox_uses_the_native_Info_editor_with_expandable_creators_and_draft_only_edits')
     checked('an_unfiled_download_shows_citation_suggestions_and_Cancel_discards_edits')
 

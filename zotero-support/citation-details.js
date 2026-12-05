@@ -26,18 +26,24 @@ window.addEventListener('load', () => {
     document.getElementById('citation-lookup').addEventListener('submit', async event => {
       event.preventDefault();
       if (lookup.disabled) return;
-      info.blurOpenField();
       lookup.disabled = apply.disabled = identifier.disabled = true;
       status.hidden = false; status.textContent = 'Looking up citation…';
       try {
+        await info.blurOpenField();
+        if (window.closed) return;
         const result = await draft.lookup(identifier.value);
         if (window.closed) return;
-        info.blurOpenField();
+        await info.blurOpenField();
+        if (window.closed) return;
         const updated = draft.applyLookup(draft.item, result, draft.documentType);
-        draft.item = info.item = updated.item;
+        info.item = updated.item;
+        // Zotero caches Info renders by item ID. Both unsaved drafts have no
+        // ID, so use the same forced refresh as Zotero's duplicate merge pane.
+        await info._forceRenderAll();
+        if (window.closed) return;
+        draft.item = updated.item;
         draft.documentType = updated.documentType;
         draft.lookedUp = true;
-        info.render();
         type.textContent = Zotero.ItemTypes.getLocalizedString(draft.item.itemTypeID);
         status.textContent = updated.retainedType
           ? 'Citation found. Review the updated fields. The item type is still ' + type.textContent + '.'
