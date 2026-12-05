@@ -35,13 +35,57 @@ var NotableCitationDraft = {
   retarget(patch, type) {
     if (!patch || patch.item_type === type || Object.keys(patch.before).length) return patch;
     const item = this.item(patch.item_type, patch.fields, '');
-    item.setType(type);
+    item.setType(Zotero.ItemTypes.getID(type));
     return {item_type: type, fields: this.fields(item, true), before: {}};
   },
 
-  async edit(ui, row, documentType, title, previous) {
-    const parent = row.payload.parent ? await notableItem(row.payload.parent) : null;
-    if (row.payload.parent && (!parent?.isRegularItem() || notableReviewItemInTrash(parent))) {
+  async lookup(value) {
+    value = value.trim();
+    const pmid = /^(?:PMID\s*:?\s*|https?:\/\/pubmed\.ncbi\.nlm\.nih\.gov\/)?(\d+)\/?$/i.exec(value)?.[1];
+    const doi = pmid ? null : Zotero.Utilities.cleanDOI(value);
+    if (!doi && !pmid) throw Error('Enter one DOI or PMID.');
+    const translate = new Zotero.Translate.Search();
+    translate.setIdentifier(pmid ? {PMID: pmid} : {DOI: doi});
+    const translators = await translate.getTranslators();
+    if (!translators.length) throw Error('Zotero has no lookup provider for this identifier.');
+    translate.setTranslator(translators);
+    // Use the same search translators as Zotero’s Add Item by Identifier.
+    // With libraryID false they return metadata without writing an item.
+    let results;
+    try { results = await translate.translate({libraryID: false, saveAttachments: false}); }
+    catch (_) { throw Error('Zotero couldn’t retrieve a citation. Check the identifier and your connection, then try again.'); }
+    const matched = (results || []).filter(item => {
+      if (!item.title || !item.itemType) return false;
+      if (pmid) return new RegExp('^PMID:\\s*' + pmid + '\\s*$', 'im').test(item.extra || '');
+      const found = item.DOI || /^DOI:\s*(\S+)/im.exec(item.extra || '')?.[1];
+      return Zotero.Utilities.cleanDOI(found || '')?.toLowerCase() === doi.toLowerCase();
+    });
+    if (matched.length !== 1) throw Error('Zotero couldn’t verify one citation for this identifier.');
+    return matched[0];
+  },
+
+  applyLookup(item, result, type) {
+    const previous = this.item(Zotero.ItemTypes.getName(item.itemTypeID), this.fields(item), '');
+    const found = this.item(result.itemType, result, '');
+    const typeID = Zotero.ItemTypes.getID(type);
+    if (previous.itemTypeID !== typeID) previous.setType(typeID);
+    if (found.itemTypeID !== typeID) found.setType(typeID);
+    const current = this.fields(previous);
+    const incoming = this.fields(found);
+    if (!incoming.creators.length) delete incoming.creators;
+    // Preserve locally written Extra lines and update DOI/PMID identifiers.
+    if (incoming.extra) {
+      const lines = incoming.extra.split(/\r?\n/).filter(Boolean);
+      const identifiers = new Set(lines.map(line => /^(DOI|PMID):/i.exec(line)?.[1].toUpperCase()).filter(Boolean));
+      const existing = (current.extra || '').split(/\r?\n/).filter(line => line && !identifiers.has(/^(DOI|PMID):/i.exec(line)?.[1].toUpperCase()));
+      incoming.extra = [...new Set([...existing, ...lines])].join('\n');
+    }
+    return this.item(type, {...current, ...incoming}, result.title);
+  },
+
+  async edit(ui, row, documentType, title, previous, parentKey = row.payload.parent) {
+    const parent = parentKey ? await notableItem(parentKey) : null;
+    if (parentKey && (!parent?.isRegularItem() || notableReviewItemInTrash(parent))) {
       throw Error('This Zotero reference is unavailable. Recheck Inbox before editing its citation.');
     }
     const seed = parent ? {item_type: Zotero.ItemTypes.getName(parent.itemTypeID), fields: this.fields(parent)}
@@ -51,7 +95,15 @@ var NotableCitationDraft = {
     const item = this.item(seed.item_type, {...seed.fields, ...previouslyEdited}, title);
     const window = ui.view;
     if (!window || window.closed || ui.stopped) return;
-    const args = {item, accepted: false};
+    const args = {item, accepted: false, documentType, lookup: value => this.lookup(value),
+      applyLookup: (current, result, currentDocumentType) => {
+        const types = ui.latest.citation_types || {};
+        const documentType = types[currentDocumentType] === result.itemType ? currentDocumentType
+          : Object.keys(ui.latest.types).find(key => types[key] === result.itemType);
+        const type = parent || !documentType ? Zotero.ItemTypes.getName(current.itemTypeID) : result.itemType;
+        return {item: this.applyLookup(current, result, type), documentType: parent ? currentDocumentType : documentType || currentDocumentType,
+          retainedType: type !== result.itemType};
+      }};
     ui.citationDialogOpen = true;
     try {
       window.openDialog('chrome://notable/content/citation-details.xhtml', 'notable-citation-details',
@@ -61,7 +113,7 @@ var NotableCitationDraft = {
     }
     if (args.error) throw Error(args.error);
     if (!args.accepted || window.closed) return;
-    const edited = this.fields(item, true);
+    const edited = this.fields(args.item, true);
     const fields = {}, before = {};
     for (const [key, value] of Object.entries(edited)) {
       if (parent) {
@@ -71,7 +123,8 @@ var NotableCitationDraft = {
       }
       fields[key] = value;
     }
-    const patch = Object.keys(fields).length ? {item_type: seed.item_type, fields, before} : null;
-    return {title: item.getField('title', false, true), patch};
+    const patch = Object.keys(fields).length
+      ? {item_type: Zotero.ItemTypes.getName(args.item.itemTypeID), fields, before} : null;
+    return {title: args.item.getField('title', false, true), patch, documentType: args.documentType, lookedUp: args.lookedUp};
   },
 };

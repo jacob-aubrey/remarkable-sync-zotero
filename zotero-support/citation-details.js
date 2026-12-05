@@ -14,7 +14,40 @@ window.addEventListener('load', () => {
     info.open = true;
     info.collapsible = false;
     info.render();
-    document.getElementById('citation-type').textContent = Zotero.ItemTypes.getLocalizedString(draft.item.itemTypeID);
+    const type = document.getElementById('citation-type');
+    type.textContent = Zotero.ItemTypes.getLocalizedString(draft.item.itemTypeID);
+    const identifier = document.getElementById('citation-identifier');
+    const lookup = document.getElementById('citation-look-up');
+    const status = document.getElementById('citation-lookup-status');
+    const apply = document.getElementById('citation-apply');
+    const extra = draft.item.getField('extra');
+    identifier.value = draft.item.getField('DOI') || /^DOI:\s*(\S+)/im.exec(extra)?.[1]
+      || /^PMID:\s*(\d+)/im.exec(extra)?.[1] || '';
+    document.getElementById('citation-lookup').addEventListener('submit', async event => {
+      event.preventDefault();
+      if (lookup.disabled) return;
+      info.blurOpenField();
+      lookup.disabled = apply.disabled = identifier.disabled = true;
+      status.hidden = false; status.textContent = 'Looking up citation…';
+      try {
+        const result = await draft.lookup(identifier.value);
+        if (window.closed) return;
+        info.blurOpenField();
+        const updated = draft.applyLookup(draft.item, result, draft.documentType);
+        draft.item = info.item = updated.item;
+        draft.documentType = updated.documentType;
+        draft.lookedUp = true;
+        info.render();
+        type.textContent = Zotero.ItemTypes.getLocalizedString(draft.item.itemTypeID);
+        status.textContent = updated.retainedType
+          ? 'Citation found. Review the updated fields. The item type is still ' + type.textContent + '.'
+          : 'Citation found. Review the updated fields, then choose Use citation.';
+      } catch (error) {
+        if (!window.closed) status.textContent = error.message;
+      } finally {
+        if (!window.closed) lookup.disabled = apply.disabled = identifier.disabled = false;
+      }
+    });
     const resize = new ResizeObserver(() => {
       const height = Math.min(window.outerHeight + scroll.scrollHeight - scroll.clientHeight, screen.availHeight - 48);
       if (height <= window.outerHeight + 2) return;
@@ -25,7 +58,7 @@ window.addEventListener('load', () => {
     });
     resize.observe(info);
     document.getElementById('citation-cancel').addEventListener('click', () => window.close());
-    document.getElementById('citation-apply').addEventListener('click', () => {
+    apply.addEventListener('click', () => {
       info.blurOpenField();
       draft.accepted = true;
       window.close();

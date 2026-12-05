@@ -12,12 +12,21 @@
     #citation-scroll { flex: 1; min-height: 0; overflow: auto; }
     #citation-type { margin: 0; font-size: 1.2em; font-weight: 600; }
     #citation-draft-hint { margin: 0; }
+    #citation-lookup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    #citation-identifier { flex: 1; min-width: 12em; }
+    #citation-lookup-status { margin: 0; }
     #citation-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
     #citation-actions button { min-height: 30px; padding-inline: 12px; }
   </html:style>
   <html:div id="citation-editor">
     <html:h1 id="citation-type">Citation details</html:h1>
     <html:p id="citation-draft-hint">Edits are saved to Zotero when you approve filing.</html:p>
+    <html:form id="citation-lookup">
+      <html:label for="citation-identifier">DOI or PMID</html:label>
+      <html:input id="citation-identifier" type="text" autocomplete="off" spellcheck="false" />
+      <html:button id="citation-look-up" type="submit">Look up citation</html:button>
+    </html:form>
+    <html:p id="citation-lookup-status" role="status" hidden="hidden" />
     <html:div id="citation-scroll" />
     <html:div id="citation-actions">
       <html:button id="citation-cancel" type="button">Cancel</html:button>

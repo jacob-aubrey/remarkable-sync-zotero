@@ -1051,12 +1051,26 @@ var NotableUI = {
     this.tagEditor = null; this.tagSearch = null; this.selected = null;
   },
   open() {
-    if (this.view && !this.view.closed) { this.view.focus(); return; }
+    if (this.view && !this.view.closed) {
+      if (this.view.windowState === this.view.STATE_MINIMIZED) this.view.restore?.();
+      this.view.focus();
+      return;
+    }
     const window = Zotero.getMainWindow();
     if (!window || window.closed) throw Error('Open the Zotero library window first.');
     this.attach(window);
+    // Windows keeps an owned window above its Zotero library without making
+    // it topmost over other applications or adding a separate taskbar button.
+    const ownership = Zotero.isWin ? ',dependent' : '';
     this.view = window.openDialog('chrome://notable/content/workspace.xhtml', 'notable-workspace',
-      'chrome,dialog=no,resizable,centerscreen,width=1040,height=760', {controller: this});
+      'chrome,dialog=no,resizable,centerscreen,width=1040,height=760' + ownership, {controller: this});
+  },
+  async showInZotero(action) {
+    const workspace = this.view;
+    const fromWorkspace = workspace?.document?.hasFocus?.() && Zotero.isWin;
+    const result = await action();
+    if (fromWorkspace && this.view === workspace && !workspace.closed) workspace.minimize();
+    return result;
   },
   openSetup() {
     if (this.view && !this.view.closed && this.view.document.getElementById('app')?.querySelector('h1')) {
@@ -3121,7 +3135,7 @@ var NotableUI = {
       const pdf = paper?.isRegularItem() && !paper.deleted
         && (await paper.getBestAttachments()).find(item => item.isPDFAttachment() && !notableReviewItemInTrash(item));
       if (!pdf) throw Error('This paper’s PDF is unavailable.');
-      await Zotero.Reader.open(pdf.id);
+      await this.showInZotero(() => Zotero.Reader.open(pdf.id));
     }, false, 'book-open').dataset.browse = 'true';
     if (page) this.button('Open page', row, async () => {
       const fresh = await this.rpc('tag_context', {key: result.key, page: result.page});
@@ -3130,11 +3144,11 @@ var NotableUI = {
       if (!item?.isPDFAttachment() || notableReviewItemInTrash(item) || item.parentKey !== result.parent) {
         throw new Error('This PDF is unavailable.');
       }
-      await Zotero.Reader.open(item.id, {pageIndex: result.page});
+      await this.showInZotero(() => Zotero.Reader.open(item.id, {pageIndex: result.page}));
     }, false, 'book-open').dataset.browse = 'true';
   },
   async showZoteroTags(key) {
-    await notableNavigateReview({target: 'references', keys: [key]});
+    await this.showInZotero(() => notableNavigateReview({target: 'references', keys: [key]}));
     const pane = Zotero.getActiveZoteroPane();
     if (pane.itemPane?.collapsed) pane.toggleItemPane();
     const container = Zotero.getMainWindow().document.getElementById('zotero-item-details');
@@ -4364,11 +4378,16 @@ var NotableUI = {
     const filename = this.field('Proposed filename', filing, this.reviewProposalValue(row, draft, 'filename'));
     let generatedFilename = !!draft.generated_filename, needsFilenamePreview = !!draft.filename_needs_refresh, previewSerial = 0, pendingPreview;
     const editedCitation = {...draft.citation};
+    const citationParent = () => row.payload.parent || (row.kind === 'cloud'
+      ? row.payload.matches?.find(item => item.key === match?.value)?.parent : '') || '';
+    let editedCitationParent = draft.citation_parent ?? (row.payload.parent || '');
     const citationEdits = () => {
       if (type.value === 'supporting_information') return {};
       if (editedCitation.native) {
+        const parent = citationParent();
+        if (editedCitationParent !== parent) throw Error('Reopen Citation details to review the citation for the selected Zotero reference.');
         const itemType = this.latest.citation_types?.[type.value];
-        return {native: !row.payload.parent && itemType
+        return {native: !parent && itemType
           ? NotableCitationDraft.retarget(editedCitation.native, itemType) : editedCitation.native};
       }
       return Object.fromEntries(Object.entries(editedCitation).filter(([key]) => key !== 'patent_number' || type.value.startsWith('patent')));
@@ -4412,14 +4431,25 @@ var NotableUI = {
       const edit = this.button('Citation details…', filing, async () => {
         edit.disabled = true;
         try {
-          const result = await NotableCitationDraft.edit(this, row, type.value, title.value, editedCitation.native);
+          const parent = citationParent();
+          const prior = editedCitationParent === parent ? editedCitation.native : null;
+          const result = await NotableCitationDraft.edit(this, row, type.value, title.value, prior, parent);
           if (!result) return;
+          editedCitationParent = parent;
           for (const key of Object.keys(editedCitation)) delete editedCitation[key];
           if (result.patch) editedCitation.native = result.patch;
+          if (result.documentType && type.value !== result.documentType) {
+            type.value = result.documentType;
+            editedFields.add('document_type');
+          }
           if (title.value !== result.title) {
             title.value = result.title;
             title.notableRefreshValue();
             editedFields.add('title');
+          }
+          if (result.lookedUp && !editedFields.has('filename')) {
+            needsFilenamePreview = true;
+            requestFilename().catch(error => this.message(error.message, true));
           }
           saveDraft();
         } finally {
@@ -4501,7 +4531,7 @@ var NotableUI = {
     approve.dataset.invalid = String(!!row.payload.local_recheck_error || this.reviewNeedsUpgrade(row));
     const saveDraft = () => this.reviewDrafts.set(row.id, {digest: row.digest, review_token: draft.review_token ?? row.payload.review_token, title: title.value, document_type: type.value, filename: filename.value,
       proposal_baseline: {title: row.payload.title, filename: row.payload.filename, document_type: row.payload.document_type}, edited_fields: [...editedFields],
-      generated_filename: generatedFilename, filename_needs_refresh: needsFilenamePreview, citation: {...editedCitation},
+      generated_filename: generatedFilename, filename_needs_refresh: needsFilenamePreview, citation: {...editedCitation}, citation_parent: editedCitationParent,
       tags: [...paperTags.tags], tag_input: paperTags.input.value, tag_defaults: [...tagDefaults],
       collection: home.value, research: Array.from(research.selectedOptions, o => o.value), match: match?.value || '',
       main_reference: main.select.value, main_query: main.query.value});
@@ -4578,7 +4608,10 @@ var NotableUI = {
   reviewNavigationButton(label, parent, target, keys, context = {}) {
     const button = this.button(label, parent, async () => {
       let result;
-      try { result = await notableNavigateReview({target, keys, ...(context.expectedParent ? {expected_parent: context.expectedParent} : {})}); }
+      try {
+        result = await this.showInZotero(() => notableNavigateReview({target, keys,
+          ...(context.expectedParent ? {expected_parent: context.expectedParent} : {})}));
+      }
       catch (error) {
         if (context.conflict) throw Error(error.message + ' Use Sync now to refresh this device conflict before deciding.');
         throw error;
@@ -4833,7 +4866,7 @@ var NotableUI = {
       const link = (this.latest.links || []).find(link => link.cloud === row.payload?.cloud);
       const item = (link?.view_key || link?.source_key) && await notableItem(link.view_key || link.source_key);
       if (!item?.isPDFAttachment()) throw new Error('No readable paper is available for this review.');
-      await Zotero.Reader.open(item.id); return;
+      await this.showInZotero(() => Zotero.Reader.open(item.id)); return;
     }
     if (!/\.(pdf|docx|pptx)$/i.test(path) || !PathUtils.isAbsolute(path)) throw new Error('No readable paper is available for this review.');
     const file = Zotero.File.pathToFile(path);
@@ -5083,7 +5116,8 @@ var NotableUI = {
       for (const issue of row.issues) this.el('p', issue, card);
       const key = row.parent || row.existing || row.candidates?.[0]?.key;
       if (key) this.button('Show matching reference in Zotero', card, async () => {
-        const item = await notableItem(key); if (item) await Zotero.getActiveZoteroPane().selectItem(item.id);
+        const item = await notableItem(key);
+        if (item) await this.showInZotero(() => Zotero.getActiveZoteroPane().selectItem(item.id));
       });
       planActions.push(this.button('Retry import for this file', card, () => {
         if (!sameSettings()) throw Error('Scan again to apply the visible folder, collection, and citation-lookup choices.');
