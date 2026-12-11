@@ -129,6 +129,7 @@ async function startup({id, rootURI}) {
   };
   Zotero.Item.prototype.getBestAttachments = notablePreferredAttachments;
   Services.scriptloader.loadSubScript(rootURI + 'folder-chooser.js', globalThis);
+  Services.scriptloader.loadSubScript(rootURI + 'progress-notice.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'ui.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'reading-status.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'status-columns.js', globalThis);

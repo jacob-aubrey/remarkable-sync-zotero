@@ -3,6 +3,7 @@ var NotableStatusColumns = {
   syncRevealPref: 'notable.syncColumn.firstShown',
   readRevealPref: 'notable.readColumn.firstShown',
   syncStates: {
+    unlinked: ['◇', 'Not linked to reMarkable'],
     synced: ['✓', 'Synced with reMarkable at the last check'],
     pending: ['↻', 'Waiting for the first sync to complete'],
     paused: ['Ⅱ', 'Sync with reMarkable is paused for this paper'],
@@ -13,7 +14,7 @@ var NotableStatusColumns = {
     unread: ['●', 'Unread'],
     unset: ['—', 'No reading status set'],
   },
-  byPaper: new Map(),
+  byItem: new Map(),
   register(pluginID) {
     const options = {
       pluginID, enabledTreeIDs: ['main'],
@@ -22,8 +23,7 @@ var NotableStatusColumns = {
     this.syncKey = Zotero.ItemTreeManager.registerColumn({
       ...options, dataKey: 'remarkable-sync-status', label: 'reMarkable', width: '100',
       htmlLabel: this.headerLabel('reMarkable', 'reMarkable sync status'),
-      dataProvider: item => item.libraryID === Zotero.Libraries.userLibraryID && item.isRegularItem() && !item.deleted
-        ? this.byPaper.get(item.key) || '' : '',
+      dataProvider: item => (item.libraryID === Zotero.Libraries.userLibraryID && this.byItem.get(item.key)) || 'unlinked',
       renderCell: (_index, data, column, _first, doc) => this.renderCell(this.syncStates[data], column, doc),
     });
     this.readKey = Zotero.ItemTreeManager.registerColumn({
@@ -97,22 +97,23 @@ var NotableStatusColumns = {
       if (issue.cloud && issue.kind !== 'keywords') needsAttention.add(issue.cloud);
     }
     const blocked = new Set(snapshot.blocked_collections || []);
-    const byPaper = new Map();
+    const byItem = new Map();
     const priority = ['synced', 'pending', 'paused', 'attention'];
     for (const link of snapshot.links || []) {
-      if (!link.parent) continue;
       const status = link.unavailable || blocked.has(link.collection) || needsAttention.has(link.cloud) ? 'attention'
         : link.paused ? 'paused' : link.revision && link.view_key ? 'synced' : 'pending';
-      if (priority.indexOf(status) > priority.indexOf(byPaper.get(link.parent))) byPaper.set(link.parent, status);
+      for (const key of [link.parent, link.source_key, link.view_key]) {
+        if (key && priority.indexOf(status) > priority.indexOf(byItem.get(key))) byItem.set(key, status);
+      }
     }
-    if (byPaper.size === this.byPaper.size && [...byPaper].every(([key, value]) => this.byPaper.get(key) === value)) return;
-    this.byPaper = byPaper;
+    if (byItem.size === this.byItem.size && [...byItem].every(([key, value]) => this.byItem.get(key) === value)) return;
+    this.byItem = byItem;
     Zotero.ItemTreeManager.refreshColumns();
   },
   unregister() {
     if (this.syncKey) Zotero.ItemTreeManager.unregisterColumn(this.syncKey);
     if (this.readKey) Zotero.ItemTreeManager.unregisterColumn(this.readKey);
     this.syncKey = this.readKey = null;
-    this.byPaper.clear();
+    this.byItem.clear();
   },
 };

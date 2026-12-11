@@ -128,27 +128,39 @@ var NotableNotebook = {
 
   async generate(ui, window, options) {
     if (this.running) throw Error('A Word notebook export is already running.');
+    const notice = globalThis.NotableProgress?.start(window, 'Word notebook', 'Collecting PDF annotations…');
     this.running = true;
     try {
       const {collection, includeChildren, tag, items} = options;
       const name = collection?.name || tag || (items.length === 1 ? items[0].getDisplayTitle() : 'selected papers');
       const title = `Notes on ${name}`;
-      if (window === ui.view) ui.message('Collecting PDF annotations…');
       const targets = collection ? this.collectionItems(collection, includeChildren).map(item => ({item}))
         : items ? this.selectionTargets(items) : await this.tagItems(ui, options);
       const sources = await this.collect(targets);
       if (!sources.length) throw Error('The selection has no PDF annotations to export.');
-      if (window.closed || ui.stopped) return;
+      if (window.closed || ui.stopped) { notice?.close(); return; }
       const suggested = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 160).trim().replace(/\.+$/, '') + '.docx';
+      notice?.update('Choose where to save the Word notebook…');
       const file = await ui.pickLocalFile(window, {title: 'Save Word notebook', mode: 'modeSave', filter: 'Word document',
         suffix: '.docx', suggested, defaultExtension: 'docx'});
-      if (!file || ui.stopped) return;
+      if (!file || ui.stopped) { notice?.close(); return; }
+      notice?.update('Writing the Word notebook…');
       if (!ui.helperLaunch) await ui.rpc('status');
       const result = await ui.readLocalReply('--local-check', {method: 'generate_notebook', params: {
         target: file.path, title, sources, replace: file.replace,
       }});
       const summary = `Saved ${result.annotations} ${result.annotations === 1 ? 'annotation' : 'annotations'} from ${result.papers} ${result.papers === 1 ? 'paper' : 'papers'} to ${file.path}.`;
-      return result.backup ? `${summary}\nThe previous copy is at ${result.backup}.` : summary;
+      const detail = result.backup ? `${summary}\nThe previous copy is at ${result.backup}.` : summary;
+      notice?.finish(detail, {action: {label: 'Open file', run: () => {
+        const saved = Zotero.File.pathToFile(file.path);
+        if (!saved.exists() || !saved.isFile()) throw Error('The saved notebook is unavailable.');
+        Zotero.launchFile(saved);
+      }}});
+      if (!notice || window === ui.view) return detail;
+    } catch (error) {
+      notice?.finish(error.message, {warning: true});
+      if (!notice || window === ui.view) throw error;
+      Zotero.logError(error);
     } finally {
       this.running = false;
     }

@@ -1,5 +1,9 @@
 # Working while sync runs
 
+## Progress notices
+
+Sync, Word notebook exports, search indexing, and library imports share the existing selected-PDF notice's in-window approach. The notice can move to a remembered corner or hide while the existing operation continues. Zotero's native progress window uses a titleless dependent dialog that Zotero positions in its own stack. ZotSeek's MIT-licensed implementation documents following the owner's minimize state on macOS. Extending the plugin's notification inside its own Zotero 10 library and reader windows keeps placement and independent hiding under the plugin's control with no additional runtime dependency. [Zotero’s progress window](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/progressWindow.js) · [ZotSeek release notes](https://github.com/introfini/ZotSeek/releases)
+
 ## Automatic change checks
 
 While Zotero is open, the plugin checks about once a minute and schedules an earlier check after a native library edit. It compares Zotero's local library version, the reMarkable root hash, and the local review revision against the last completed sync. A matching check skips cloud catalog reads, PDF hashing, and library discovery. Review state, the reMarkable metadata catalog, and file stat and digest observations survive helper restarts. Pairing changes and Zotero database identities invalidate the corresponding cached revisions.

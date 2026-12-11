@@ -66,7 +66,7 @@ async function main() {
     assert.equal(method, 'sync');
     checks.push(!!params.automatic);
     return new Promise(resolve => {
-      complete = state => resolve({...ui.latest, status: {state}});
+      complete = (state, result = {}) => resolve({...ui.latest, status: {state}, ...result});
     });
   };
 
@@ -100,6 +100,22 @@ async function main() {
   complete('ready'); await resumedCheck;
   assert.equal(ui.syncControlLabel(), 'Sync now');
   assert.deepEqual(checks, [false, true, false, false]);
+  const noticeCalls = [];
+  context.Zotero = {getMainWindow: () => null};
+  context.NotableProgress = {start(owner, title, message, {background}) {
+    noticeCalls.push(background ? 'quiet start' : 'visible start');
+    return {close: () => noticeCalls.push('close'), finish: message => noticeCalls.push(message),
+      update: () => {}, show: () => noticeCalls.push('show')};
+  }};
+  const unchanged = ui.action('sync', {automatic: true});
+  complete('ready', {sync_unchanged: true});
+  await unchanged;
+  assert.deepEqual(noticeCalls, ['quiet start', 'close'], 'An unchanged automatic sync never shows a completion');
+  const changed = ui.action('sync', {automatic: true});
+  complete('ready', {sync_unchanged: false, status: {state: 'ready', message: 'Updated a linked PDF.',
+    result: {actions: [{publication_action: 'update'}]}}});
+  await changed;
+  assert.deepEqual(noticeCalls.slice(2), ['quiet start', 'Updated a linked PDF.']);
   ui.stopped = true; ui.schedule(); assert.equal(timers.size, 0);
   console.log('PASS: automatic deadline, busy retry, backoff, and full-sync button start, pause, and resume');
 }

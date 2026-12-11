@@ -5,24 +5,40 @@ const vm = require('node:vm');
 
 async function test() {
   const registrations = [], removed = [], calls = [], prompts = [], updates = [], readerHooks = new Map(), timers = new Map();
+  const prefs = new Map();
   let confirm = true;
   const scope = {setTimeout: (callback, delay) => { const token = Symbol(); timers.set(token, {callback, delay}); return token; },
     clearTimeout: token => timers.delete(token), Zotero: {
     Libraries: {userLibraryID: 1},
+    Prefs: {get: key => prefs.get(key), set: (key, value) => prefs.set(key, value)},
     MenuManager: {registerMenu: data => registrations.push(data), unregisterMenu: id => removed.push(id)},
     Reader: {registerEventListener(type, listener) { readerHooks.set(type, listener); }, unregisterEventListener(type) { readerHooks.delete(type); }},
     logError: error => { throw error; },
   }, Services: {prompt: {alert: assert.fail, confirm(window, title, message) { prompts.push({title, message}); return confirm; }}},
   notableReviewItemInTrash: item => !!(item.deleted || item.parentItem?.deleted)};
-  for (const file of ['notebook.js', 'context-menu.js']) {
+  for (const file of ['progress-notice.js', 'notebook.js', 'context-menu.js']) {
     vm.runInNewContext(readFileSync(join(__dirname, '../zotero-support', file), 'utf8'), scope);
   }
   const menu = scope.NotableContextMenu, notebook = scope.NotableNotebook;
   function windowFixture() {
     function element(tag) {
+      const listeners = new Map();
       return {children: [], style: {}, attributes: {},
+        addEventListener(type, listener) { listeners.set(type, listener); },
+        dispatch(type, event = {}) { listeners.get(type)?.({type, ...event}); },
+        contains(child) { return this.children.includes(child); },
+        setPointerCapture() {},
+        getBoundingClientRect() {
+          const shift = /translate\((-?\d+)px, (-?\d+)px\)/.exec(this.style.transform || '');
+          const left = (this.style.left ? 16 : 664) + Number(shift?.[1] || 0);
+          const top = (this.style.top ? 16 : 584) + Number(shift?.[2] || 0);
+          return {left, top, right: left + 320, bottom: top + 100, width: 320, height: 100};
+        },
+        focus() {},
         setAttribute(key, value) { this.attributes[key] = value; },
+        removeAttribute(key) { delete this.attributes[key]; },
         set textContent(value) { this.text = value; if (tag === 'div') updates.push(value); },
+        get textContent() { return this.text; },
         set value(value) { this.progress = value; updates.push(value); },
         append(...children) {
           for (const child of children) { child.parent = this; child.isConnected = true; }
@@ -33,7 +49,7 @@ async function test() {
       };
     }
     return {document: {documentElement: element('window'), createElementNS: (_namespace, tag) => element(tag)},
-      addEventListener() {}, removeEventListener() {}};
+      innerWidth: 1000, innerHeight: 700, addEventListener() {}, removeEventListener() {}};
   }
   const ui = {id: 'plugin', shortName: 'reMarkable Sync', latest: {config: {tablet_root: 'root'}, links: []},
     open: () => calls.push(['open']), openSetup() {}, openContextTab: tab => calls.push(['tab', tab]),
@@ -109,16 +125,33 @@ async function test() {
   const beforeSyncPrompts = prompts.length;
   const selectedContext = context([a, b, aPDF]);
   const pending = find('Sync selected papers now').onCommand(null, selectedContext);
-  const [panel] = selectedContext.menuElem.ownerGlobal.document.documentElement.children;
+  const owner = selectedContext.menuElem.ownerGlobal;
+  const [panel] = owner.document.documentElement.children;
   assert.equal(panel.id, 'notable-selected-sync-progress', 'Show selected progress inside the library immediately');
   assert.equal(panel.style.pointerEvents, 'none');
   assert.equal(menu.canSyncSelection(ui), false, 'A duplicate command cannot replace an active notice');
+  const [title, move, hide] = panel.children[0].children;
+  move.dispatch('click');
+  assert.equal(panel.style.left, '16px');
+  assert.equal(panel.style.right, '');
+  title.dispatch('pointerdown', {button: 0, pointerId: 1, clientX: 50, clientY: 600});
+  title.dispatch('pointermove', {pointerId: 1, clientX: 50, clientY: 30});
+  title.dispatch('pointerup', {pointerId: 1, clientX: 50, clientY: 30});
+  assert.equal(panel.style.top, '16px', 'Dragging snaps to the new corner');
+  hide.dispatch('click');
+  assert.equal(panel.isConnected, false);
   await pending;
-  assert.equal(panel.children[2].progress, 100);
+  assert.deepEqual(owner.document.documentElement.children, [], 'A hidden job stays hidden after it finishes');
   const [completion] = timers.values();
   assert.equal(completion.delay, 6000, 'Keep the result visible when the worker finishes');
-  completion.callback();
-  assert.equal(panel.isConnected, false);
+  scope.NotableProgress.restore(owner);
+  const [restored] = owner.document.documentElement.children;
+  assert.equal(restored.style.left, '16px', 'Restoring remembers the position');
+  assert.equal(restored.style.top, '16px');
+  assert.equal(restored.children[1].textContent, 'Selected sync complete.');
+  assert.equal(restored.children[2].progress, 100);
+  [...timers.values()][0].callback();
+  assert.equal(restored.isConnected, false);
   assert.equal(calls.at(-1)[0], 'sync_selected');
   assert.deepEqual(Array.from(calls.at(-1)[1].targets, target => target.cloud), ['cloud-a', 'cloud-b']);
   assert.equal(prompts.length, beforeSyncPrompts, 'Ordinary selected sync does not need a destructive-action confirmation');
@@ -155,8 +188,9 @@ async function test() {
   updates.length = 0;
   await readerMenus[0].groups[0][0].onCommand();
   assert.deepEqual(Array.from(calls.at(-1)[1].targets, target => target.cloud), ['cloud-a']);
-  assert.deepEqual(updates, ['Waiting for the Inbox check before syncing 1 selected PDF…', 'shown',
-    'Syncing 1 selected PDF…', 'Publishing a paper to Zotero…', 50, 100, 'Selected sync complete.']);
+  assert.ok(updates.includes('Waiting for the Inbox check before syncing 1 selected PDF…'));
+  assert.ok(updates.includes('Publishing a paper to Zotero…') && updates.includes(50));
+  assert.ok(updates.includes(100) && updates.includes('Selected sync complete.'));
   assert.equal(readerPanel.isConnected, false, 'A second sync replaces the previous result');
   assert.equal(readerWindow.document.documentElement.children.length, 1);
   ui.inboxChecking = false;
@@ -167,6 +201,7 @@ async function test() {
   await find('Pause paper link (keep both copies)').onCommand(null, context([a]));
   assert.equal(calls.length, count, 'A removed link must not run a stale menu command');
   menu.unregister();
+  scope.NotableProgress.clear();
   assert.equal(timers.size, 0, 'Unloading removes scheduled notices from all windows');
   assert.equal(readerHooks.size, 0);
   assert.deepEqual(removed, [...menu.menuIDs]);

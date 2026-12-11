@@ -524,8 +524,10 @@ async function main() {
     assert.equal(value('MATCH'), 'attention');
     assert.equal(value('WAIT'), 'pending');
     assert.equal(value('PAUSE'), 'paused');
-    assert.equal(value('MATCH', 2), '');
-    assert.equal(value('MATCH', 1, () => false), '');
+    assert.equal(value('MATCH', 2), 'unlinked', 'A group item must not inherit a personal link with the same key');
+    assert.equal(value('UNLINKED'), 'unlinked');
+    assert.equal(value('EXTRAPDF', 1, () => false), 'unlinked', 'An unrelated attachment gets its own status');
+    assert.equal(value('PDF', 1, () => false), 'synced', 'A linked PDF has its exact status even if its paper has another conflict');
     assert.equal(refreshes, 1, 'Unchanged state does not refresh the native tree');
     column.update({links});
     assert.equal(value('MATCH'), 'synced');

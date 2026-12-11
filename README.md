@@ -19,7 +19,7 @@ In **Linked papers**, the citation, fields and tags, and full-text modes use Zot
 
 In **Tags**, type to narrow the list of tag names, then select tags to filter results as you go. Paper tags are shared with the Zotero reference. **Show Zotero tags** opens the reference’s native Tags section. Page tags are saved for individual pages of linked PDFs. Use the tag button in the PDF reader to edit paper and page tags together.
 
-In Zotero’s item list, the **Read** column shows each paper’s reading status beside the **reMarkable** sync column. Hover over either icon for its label.
+In Zotero’s item list, the **Read** column shows each paper’s reading status beside the **reMarkable** sync column. An outlined diamond marks an unlinked entry. Hover over either icon for its label.
 
 Inbox filing starts new papers with a removable `unread` tag alongside their keywords. In Zotero, right-click a paper or PDF and choose **Mark as read** or **Mark as unread** to switch its tag. Filter by reading status in **Linked papers**, or select the `read` or `unread` tag in Zotero.
 
@@ -38,6 +38,8 @@ Choose **Sync selected papers now** to update the linked PDFs for the selected r
 In an open linked PDF, right-click and choose **reMarkable Sync → Sync this PDF now**. Selected syncs show progress in the bottom-right corner of the library or reader window where you started them. Every sync refreshes an updated linked PDF in its existing reader, including its annotation sidebar, while retaining the reading page and zoom. New tablet notes appear once the tablet has uploaded them to reMarkable Cloud and the plugin receives them.
 
 The workspace’s **Sync now** button checks for changes and changes to **Pause sync** during the check. Once the check pauses safely, choose **Resume sync** to check again. With automatic sync on, the plugin checks reMarkable about once a minute while Zotero is open, even with the sync workspace closed. Zotero edits can trigger an earlier check. An unchanged check skips the library scan, and periodic reconciliation detects files changed directly on disk. Right-click sync keeps the workspace button’s current label.
+
+Progress appears in a bottom-right notice for manual sync, Word notebook exports, search indexing, and library imports. Drag the title or choose **Move** to place it in another corner. **Hide** clears the notice while the operation continues. Use **Tools → Show reMarkable progress** or the equivalent command in the library or reader context menu to bring it back. Automatic checks with no changes stay quiet.
 
 Existing papers receive the same passage grouping as new papers: consecutive highlighted text of one color becomes one annotation. Handwriting regions include contained words and use more forgiving spacing. Annotation tags, saved note content, and old source links are preserved during regrouping, and stale image thumbnails are rebuilt before the sync is recorded as complete.
 
@@ -78,7 +80,7 @@ $python = '.\.venv\Scripts\python.exe'
 & $python tools/verify_vendored_core.py
 $env:NOTABLE_BUILD_RESOURCES = (Resolve-Path './ocr-build-resources').Path
 & $python -m PyInstaller --noconfirm --distpath build/runtime 'reMarkable Sync Worker.spec'
-& $python tools/build_zotero_support.py --output dist/reMarkable-Sync-for-Zotero-0.19.49.xpi --runtime build/runtime/remarkable-sync-worker.exe --verify-runtime --update-manifest
+& $python tools/build_zotero_support.py --output dist/reMarkable-Sync-for-Zotero-0.19.50.xpi --runtime build/runtime/remarkable-sync-worker.exe --verify-runtime --update-manifest
 ```
 
 The build generates `updates.json` beside the XPI. For a release, tag the matching source, attach both files and the corresponding source to the GitHub release, and verify the downloads before publishing it as the latest release. Keep the version in the filename and the plugin manifest in sync.

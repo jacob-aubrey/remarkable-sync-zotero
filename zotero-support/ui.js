@@ -65,7 +65,13 @@ var NotableUI = {
       Zotero.MenuManager.registerMenu({menuID: 'notable-' + target.replaceAll('/', '-'), pluginID: this.id, target,
         menus: [{menuType: 'menuitem', icon: target === 'main/menubar/tools' ? 'chrome://notable/content/icons/tablet.svg' : undefined,
           onShowing: (event, {menuElem}) => menuElem.setAttribute('label', label),
-          onCommand: () => this.open()}]});
+          onCommand: () => this.open()},
+        {menuType: 'menuitem',
+          onShowing: (_event, context) => {
+            context.menuElem.setAttribute('label', 'Show reMarkable progress');
+            context.setVisible(!!globalThis.NotableProgress?.candidate());
+          },
+          onCommand: (_event, {menuElem}) => globalThis.NotableProgress?.restore(menuElem.ownerGlobal)}]});
     }
     globalThis.NotableContextMenu?.register(this);
     // Startup is awaited while Zotero initializes plugins, before its first
@@ -189,6 +195,7 @@ var NotableUI = {
   },
   async stop() {
     this.stopped = true;
+    globalThis.NotableProgress?.clear();
     this.cancelAfterSync('The plugin closed before this action could start.');
     this.hideButtonHelp();
     Zotero.Reader.unregisterEventListener('renderToolbar', this.readerToolbar);
@@ -518,12 +525,16 @@ var NotableUI = {
       this.refreshLocalCheckActivity();
     }
     const inboxBefore = method === 'check_inbox' && !quiet ? this.inboxRows() : null;
+    const notice = !quiet && method === 'scan_library' ? this.operationNotice(method) : null;
     job.result = (async () => {
       try {
         const result = await this.readLocalReply('--local-check', {method, params}, detail => {
-          if (!quiet && method === 'scan_library') { job.activity = detail; this.refreshLocalCheckActivity(); }
+          if (!quiet && method === 'scan_library') {
+            job.activity = detail; this.refreshLocalCheckActivity();
+            notice?.update(detail);
+          }
         });
-        if (this.stopped || connection !== this.filingConnection()) return;
+        if (this.stopped || connection !== this.filingConnection()) { notice?.close(); return; }
         if (method === 'scan_library') this.latest.bulk = this.localBulkPlan = result.bulk;
         this.reviewRetirementPending ||= !!result.review_retirement_deferred;
         let changed = false;
@@ -559,9 +570,11 @@ var NotableUI = {
           this.message(result.inbox_issues?.length ? 'Couldn’t finish checking Inbox. Try again.' : this.inboxCheckResult(inboxBefore),
             !!result.inbox_issues?.length);
         }
+        if (notice) this.finishOperationNotice(notice, method, result);
         return result;
       } catch (error) {
         if (params.discover) this.zoteroInboxDirty = true;
+        notice?.finish(error.message, {warning: true});
         throw error;
       } finally {
         jobs.delete(group);
@@ -789,7 +802,13 @@ var NotableUI = {
       }
       this.updateActivity();
     } else if (checkingZoteroFiles && this.operation?.detail === message) this.operation.updated = Date.now();
-    else this.message(message);
+    else {
+      const imported = /^Importing \/ reusing document (\d+) of (\d+)/.exec(message);
+      if (message !== 'Still working...') {
+        this.operation?.notice?.update(message, imported ? {checked: Number(imported[1]) - 1, total: Number(imported[2])} : undefined);
+      }
+      this.message(message);
+    }
     if (!this.latest || !Array.isArray(response.links)) return;
     const previous = new Map((this.latest.links || []).map(row => [row.cloud, row]));
     this.latest.links = response.links.map(row => ({...previous.get(row.cloud), ...row, unavailable: !!row.unavailable}));
@@ -1222,7 +1241,35 @@ var NotableUI = {
       if (this.tagEditor === context && this.tab === 'tags' && this.view?.document && !this.view.closed) this.render();
     }
   },
-  async action(method, params = {}, render = true, onProgress) {
+  operationNotice(method, owner = this.view, background = false) {
+    const copy = {
+      sync: ['reMarkable Sync', 'Checking for changes…'],
+      reindex: ['Search index', 'Rebuilding the PDF search index…'],
+      scan_library: ['Library import', 'Scanning your Windows folder…'],
+      import_library: ['Library import', 'Importing papers into Zotero…'],
+      retry_bulk: ['Library import', 'Rechecking the selected paper…'],
+    }[method];
+    if (!copy || !globalThis.NotableProgress) return null;
+    return NotableProgress.start(background ? Zotero.getMainWindow() : owner, ...copy, {background});
+  },
+  finishOperationNotice(notice, method, result, {automatic = false, priorReview = 0} = {}) {
+    const status = result.status;
+    if (method === 'sync') {
+      const review = this.syncReviewAvailable();
+      const changed = status?.result?.actions?.some(action => action.publication_action !== 'unchanged');
+      if (automatic && (result.sync_unchanged || (!changed && review <= priorReview))) { notice.close(); return; }
+      notice.finish(status?.message || 'Sync finished.', {
+        action: review ? {label: 'Open Sync Conflicts', run: () => this.openContextTab('sync-review')} : undefined,
+      });
+    } else if (method === 'reindex') {
+      const missing = result.pages_without_text?.length || 0;
+      notice.finish(missing ? 'Search index rebuilt. Some pages still have no searchable text.' : 'PDF search index rebuilt.');
+    } else {
+      const message = method === 'scan_library' ? 'Folder scan finished.' : status?.message || 'Import updated.';
+      notice.finish(message, {action: {label: 'Show import review', run: () => this.openContextTab('import')}});
+    }
+  },
+  async action(method, params = {}, render = true, onProgress, owner) {
     if (this.canCheckDuringSync()) {
       if (method === 'recheck_keyword_warnings') return this.recheckKeywordsDuringSync(params, render);
       if (method === 'check_inbox') {
@@ -1252,7 +1299,7 @@ var NotableUI = {
     }
     if (['scan_library', 'import_library', 'retry_bulk'].includes(method)) {
       const scan = this.localCheckJobs?.get('scan_library');
-      if (scan) { await scan.result.catch(() => {}); return this.action(method, params, render); }
+      if (scan) { await scan.result.catch(() => {}); return this.action(method, params, render, onProgress, owner); }
       this.localBulkPlan = null;
     }
     if (['connect', 'configure', 'disconnect_folder'].includes(method) || (method === 'maintenance' && params.action === 'restore')) {
@@ -1285,10 +1332,19 @@ var NotableUI = {
       acknowledge_review_finding: 'Saving this library decision', reindex: 'Rebuilding the search index', folders: 'Loading folders',
       maintenance: 'Running the selected local library action', apply_tag_edit: 'Applying saved tag changes'};
     const detail = checkingInbox ? '' : 'Starting…';
+    const notice = params.dismiss ? null : this.operationNotice(method, owner, !!params.automatic);
+    const priorReview = method === 'sync' && notice ? this.syncReviewAvailable() || 0 : 0;
     this.operation = {method: syncing ? 'sync' : method, scoped: scopedSync, targetCount: params.targets?.length,
       automatic: !!params.automatic, title: labels[method] || 'Updating your setup',
-      started: Date.now(), updated: Date.now(), detail};
+      started: Date.now(), updated: Date.now(), detail, notice};
     if (scopedSync) this.operation.onProgress = onProgress;
+    if (method === 'sync' && notice) {
+      this.operation.onProgress = (message, papers) => {
+        if (message === 'Starting…') return;
+        notice.update(message.replace(/ \[tablet item [^\]]+\]/, ''), papers);
+        if (params.automatic && /^(Sending approved paper|Preparing Zotero publication)/.test(message)) notice.show();
+      };
+    }
     if (syncing) this.badge();
     else if (!checkingInbox) this.message(detail);
     this.disable(true);
@@ -1353,6 +1409,7 @@ var NotableUI = {
       else if (!syncing || !params.automatic || previousSyncFailure || this.latest.status?.state === 'needs_attention') {
         this.message(checkingInbox ? this.inboxCheckResult(previousInbox) : this.statusMessage());
       }
+      if (notice) this.finishOperationNotice(notice, method, result, {automatic: params.automatic, priorReview});
       return result;
     } catch (error) {
       if (checkingInbox) {
@@ -1365,6 +1422,11 @@ var NotableUI = {
         this.failures = (this.failures || 0) + 1;
         this.syncFailure = error.message;
         this.cancelAfterSync('Sync stopped before the current state could be checked. Review the item and choose the action again.', true);
+      }
+      if (notice) {
+        if (params.automatic && this.failures > 1) notice.close();
+        else notice.finish(error.message, {warning: true, action: syncing
+          ? {label: 'Open Sync Conflicts', run: () => this.openContextTab('sync-review')} : undefined});
       }
       if (this.latest) this.latest.status = {...this.latest.status, state: 'needs_attention', message: error.message};
       this.badge(); this.message(error.message, true); throw error;

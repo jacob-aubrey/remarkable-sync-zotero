@@ -2,7 +2,6 @@
 var NotableContextMenu = {
   menuIDs: ['notable-context-items', 'notable-context-collection'],
   windows: new Map(),
-  syncProgress: new Map(),
 
   items(context) {
     const items = context.items || [];
@@ -58,62 +57,6 @@ var NotableContextMenu = {
       }, ui);
     }};
   },
-  showSyncProgress(window, detail) {
-    const owner = window && !window.closed ? window : Zotero.getMainWindow();
-    if (!owner || owner.closed) return;
-    this.syncProgress.get(owner)?.();
-    const doc = owner.document;
-    const html = 'http://www.w3.org/1999/xhtml';
-    const panel = doc.createElementNS(html, 'section');
-    panel.id = 'notable-selected-sync-progress';
-    // Keep the notice inside the library or reader instead of opening a
-    // separate native window that can steal focus or be covered.
-    Object.assign(panel.style, {
-      position: 'fixed', right: '16px', bottom: '16px', zIndex: '10000',
-      boxSizing: 'border-box', width: 'min(320px, calc(100vw - 32px))',
-      padding: '10px 12px', border: '1px solid var(--stroke-secondary, GrayText)',
-      borderRadius: '6px', background: 'var(--material-background, Canvas)',
-      color: 'var(--fill-primary, CanvasText)', boxShadow: '0 3px 12px #0005',
-      font: 'message-box', fontSize: '13px', lineHeight: '1.4',
-      overflowWrap: 'anywhere', pointerEvents: 'none',
-    });
-    const title = doc.createElementNS(html, 'strong');
-    title.textContent = 'reMarkable Sync';
-    const status = doc.createElementNS(html, 'div');
-    status.setAttribute('role', 'status');
-    status.textContent = detail;
-    const meter = doc.createElementNS(html, 'progress');
-    Object.assign(meter.style, {display: 'block', width: '100%', height: '6px', marginTop: '6px'});
-    meter.setAttribute('aria-label', 'Selected PDF sync progress');
-    meter.max = 100;
-    panel.append(title, status, meter);
-    doc.documentElement.append(panel);
-
-    let timer;
-    const close = () => {
-      clearTimeout(timer);
-      owner.removeEventListener('unload', close);
-      panel.remove();
-      this.syncProgress.delete(owner);
-    };
-    owner.addEventListener('unload', close, {once: true});
-    this.syncProgress.set(owner, close);
-    return {
-      update(message, papers) {
-        status.textContent = message;
-        if (papers) meter.value = Math.min(99, Math.floor(100 * papers.checked / papers.total));
-      },
-      finish(message, failed = false) {
-        if (!panel.isConnected) return;
-        if (failed) {
-          status.setAttribute('role', 'alert');
-          meter.remove();
-        } else meter.value = 100;
-        status.textContent = message;
-        timer = setTimeout(close, failed ? 12000 : 6000);
-      },
-    };
-  },
   async syncTargets(ui, window, links) {
     if (ui.stopped) return;
     if (!this.canSyncSelection(ui)) throw Error('Wait for the current operation to finish before syncing these PDFs.');
@@ -121,8 +64,9 @@ var NotableContextMenu = {
       ['cloud', 'parent', 'source_key', 'view_key'].map(key => [key, link[key] || '']))])).values()];
     if (!targets.length) throw Error('Choose a linked paper or PDF to sync.');
     const selection = `${targets.length} selected ${targets.length === 1 ? 'PDF' : 'PDFs'}`;
-    const progress = this.showSyncProgress(window,
-      ui.inboxChecking ? `Waiting for the Inbox check before syncing ${selection}…` : `Syncing ${selection}…`);
+    const progress = NotableProgress.start(window, ui.shortName,
+      ui.inboxChecking ? `Waiting for the Inbox check before syncing ${selection}…` : `Syncing ${selection}…`,
+      {id: 'notable-selected-sync-progress'});
     this.syncingSelection = true;
     try {
       const result = await ui.action('sync_selected', {targets, connection: JSON.parse(ui.filingConnection())},
@@ -130,11 +74,14 @@ var NotableContextMenu = {
           progress?.update(detail === 'Starting…' ? `Syncing ${selection}…` : detail.replace(/ \[tablet item [^\]]+\]/, ''), papers);
         });
       if (!result) throw Error('Another operation started. Choose Sync again when it finishes.');
-      progress?.finish(result.status?.message || 'Selected PDF sync finished.');
+      const review = result.status?.state === 'needs_review';
+      progress.finish(result.status?.message || 'Selected PDF sync finished.', {
+        action: review ? {label: 'Open Sync Conflicts', run: () => ui.openContextTab('sync-review')} : undefined,
+      });
       return result;
     } catch (error) {
       Zotero.logError(error);
-      progress?.finish(error.message, true);
+      progress.finish(error.message, {warning: true});
     } finally { this.syncingSelection = false; }
   },
   showLinks(ui, links) {
@@ -199,7 +146,8 @@ var NotableContextMenu = {
         async context => { ui.open(); await ui.action('link', {identity: one(context).cloud, paused: false}); }, writable,
         context => `Resume the link for “${one(context).name || 'this paper'}”?\n\nFuture syncs can update its PDFs, tags, filenames, and locations on Zotero and reMarkable. The current edition will be checked before resuming.`),
       this.command(ui, 'Rebuild reMarkable PDF search index', availablePDF, async context => {
-        ui.open(); await ui.action('reindex', {key: one(context).view_key});
+        try { await ui.action('reindex', {key: one(context).view_key}, true, undefined, this.window(context)); }
+        catch (error) { Zotero.logError(error); }
       }, writable, context => `Rebuild the local search index for “${one(context).name || 'this PDF'}”?\n\nThis replaces its cached search text and may run OCR. The PDF and its annotations will stay in place.`),
       this.command(ui, 'Export source-linked annotations…', availablePDF, async context => {
         const link = one(context), connection = ui.filingConnection();
@@ -239,6 +187,8 @@ var NotableContextMenu = {
           context.setVisible(!!visible(context));
         }, menus: [...menus, {menuType: 'separator'},
           this.command(ui, 'Open reMarkable Sync…', () => true, () => ui.open()),
+          this.command(ui, 'Show reMarkable progress', () => !!globalThis.NotableProgress?.candidate(),
+            context => NotableProgress.restore(this.window(context))),
           this.command(ui, 'Sync setup…', () => true, () => ui.openSetup()),
         ],
       }]});
@@ -255,6 +205,8 @@ var NotableContextMenu = {
         disabled: !!NotableNotebook.running, onCommand: () => this.exportTag(ui, reader._window, {
           tag, libraryID: pdf.libraryID, annotationTags: true,
         })});
+      if (globalThis.NotableProgress?.candidate()) commands.push({label: 'Show reMarkable progress',
+        onCommand: () => NotableProgress.restore(reader._window)});
       if (commands.length) append({label: ui.shortName, groups: [commands]});
     };
     for (const type of ['createSelectorContextMenu', 'createViewContextMenu', 'createAnnotationContextMenu', 'createThumbnailContextMenu']) {
@@ -335,7 +287,6 @@ var NotableContextMenu = {
     this.windows.set(window, {nodes, contextmenu, showing});
   },
   detach(window) {
-    this.syncProgress.get(window)?.();
     const state = this.windows.get(window);
     if (!state) return;
     window.document.removeEventListener('contextmenu', state.contextmenu, true);
@@ -350,6 +301,5 @@ var NotableContextMenu = {
     }
     this.readerTagMenu = null;
     for (const window of this.windows.keys()) this.detach(window);
-    for (const close of this.syncProgress.values()) close();
   },
 };

@@ -92,6 +92,7 @@ async function startup({rootURI}) {
               await wait(() => reader._internalReader?._primaryView?._iframeWindow?.PDFViewerApplication?.pdfDocument,
                 'The reader did not open the test PDF');
               const previous = ui.action, checkInbox = ui.checkInbox, requests = [];
+              let noticeError;
               // The synthetic links must survive while the reader is opening.
               ui.checkInbox = async () => {};
               await wait(() => !ui.inboxChecking, 'The existing local Inbox check did not finish');
@@ -112,16 +113,38 @@ async function startup({rootURI}) {
                 if (method !== 'sync_selected') throw Error('A context sync invoked a whole-library action');
                 const selected = params.targets.length;
                 const message = `Syncing ${selected} selected ${selected === 1 ? 'PDF' : 'PDFs'}…`;
-                await wait(() => {
-                  const panel = notice();
-                  if (!panel?.textContent.includes(message)) return false;
-                  const rect = panel.getBoundingClientRect();
-                  const style = win.getComputedStyle(panel);
-                  return style.position === 'fixed' && style.visibility === 'visible' && panel.checkVisibility()
-                    && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.left >= 0
-                    && Math.abs(win.innerWidth - rect.right - 16) < 2
-                    && Math.abs(win.innerHeight - rect.bottom - 16) < 2;
-                }, () => 'The selected sync notice did not render inside the source window: ' + JSON.stringify(noticeGeometry()));
+                try {
+                  await wait(() => {
+                    const panel = notice();
+                    if (!panel?.textContent.includes(message)) return false;
+                    const rect = panel.getBoundingClientRect();
+                    const style = win.getComputedStyle(panel);
+                    return style.position === 'fixed' && style.visibility === 'visible' && panel.checkVisibility()
+                      && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.left >= 0
+                      && Math.abs(win.innerWidth - rect.right - 16) < 2
+                      && Math.abs(win.innerHeight - rect.bottom - 16) < 2;
+                  }, () => 'The selected sync notice did not render inside the source window: ' + JSON.stringify(noticeGeometry()));
+                  if (!requests.length) {
+                    const move = () => notice().querySelector('[aria-label="Move progress to the next corner"]').click();
+                    move();
+                    if (Math.abs(notice().getBoundingClientRect().left - 16) >= 2) throw Error('Moving progress did not change its corner');
+                    notice().querySelector('[aria-label="Hide progress"]').click();
+                    if (notice()) throw Error('Hide left the progress notice covering the window');
+                    const tools = win.document.getElementById('menu_ToolsPopup');
+                    tools.dispatchEvent(new win.Event('popupshowing', {bubbles: true}));
+                    const restore = [...tools.children].find(item => item.getAttribute('label') === 'Show reMarkable progress');
+                    if (!restore || restore.hidden) throw Error('The Zotero Tools menu cannot restore progress');
+                    restore.doCommand();
+                    await wait(() => notice() && Math.abs(notice().getBoundingClientRect().left - 16) < 2,
+                      () => 'Restoring progress lost its chosen corner: ' + JSON.stringify({
+                        ...noticeGeometry(), corner: Zotero.Prefs.get('notable.progressCorner', true),
+                      }));
+                    for (let position = 0; position < 3; position++) move();
+                  }
+                } catch (error) {
+                  noticeError = error;
+                  throw error;
+                }
                 requests.push(params);
                 return {...ui.latest, status: {state: 'ready', message: 'Selected PDFs synced.'}};
               };
@@ -137,7 +160,10 @@ async function startup({rootURI}) {
                 sub.dispatchEvent(new win.Event('popupshowing', {bubbles: true}));
                 const sync = sub.querySelector('menuitem[label="Sync selected papers now"]');
                 if (!sync || sync.disabled) throw Error('The reference selection has no usable scoped sync');
-                sync.doCommand(); await wait(() => requests.length === 1,
+                sync.doCommand(); await wait(() => {
+                  if (noticeError) throw noticeError;
+                  return requests.length === 1;
+                },
                   () => 'Reference sync did not execute: ' + JSON.stringify(noticeGeometry()));
                 win.Zotero_Tabs.select(reader.tabID);
                 const pdfWindow = reader._internalReader._primaryView._iframeWindow;
@@ -234,6 +260,11 @@ async function startup({rootURI}) {
             ui.badge();
             await win.ZoteroPane.selectItem(paper.id);
             const visible = element => !!element?.getClientRects().length && !element.hidden;
+            const savedNotebook = (document, target) => {
+              const notice = document.getElementById('notable-progress');
+              const open = notice?.querySelector('button[aria-label="Open file"]');
+              return visible(open) && notice.querySelector('[role="status"]')?.textContent.includes(target) && open;
+            };
             await wait(() => [...win.document.querySelectorAll('.virtualized-table-header .cell')].some(node => visible(node) && node.textContent.trim() === 'reMarkable'),
               'The reMarkable header is hidden in the real item list');
             await wait(() => [...win.document.querySelectorAll('[aria-label="Synced with reMarkable at the last check"]')]
@@ -288,9 +319,24 @@ async function startup({rootURI}) {
             if (!has(multiple, 'Generate Word notebook…')) throw Error('Multiple PDFs cannot export a notebook');
             ui.pickLocalFile = async () => ({path: command.selectionTarget, replace: false});
             try {
-              has(multiple, 'Generate Word notebook…').doCommand();
-              await wait(() => doc.getElementById('message').textContent.includes(command.selectionTarget) && IOUtils.exists(command.selectionTarget),
-                'The selected-PDF menu did not export a notebook');
+              const generateSelection = await wait(() => {
+                const candidate = has(multiple, 'Generate Word notebook…');
+                return candidate && !candidate.disabled && candidate;
+              }, 'The multiple-PDF export command stayed disabled');
+              generateSelection.doCommand();
+              const openFile = await wait(() => savedNotebook(win.document, command.selectionTarget),
+                () => 'The selected-PDF menu did not export a notebook. ' + JSON.stringify({
+                  libraryNotice: win.document.getElementById('notable-progress')?.outerHTML,
+                  workspaceNotice: doc.getElementById('notable-progress')?.outerHTML,
+                  workspaceMessage: doc.getElementById('message').textContent,
+                }));
+              const launchFile = Zotero.launchFile;
+              let launched;
+              Zotero.launchFile = file => { launched = file.path; };
+              try {
+                openFile.click();
+                if (launched !== command.selectionTarget) throw Error('Open file did not launch the exported notebook');
+              } finally { Zotero.launchFile = launchFile; }
             } finally { ui.pickLocalFile = pickLocalFile; }
 
             // Native tag selector: the right-clicked tag can differ from active filters.
@@ -303,8 +349,8 @@ async function startup({rootURI}) {
             ui.pickLocalFile = async () => ({path: command.tagTarget, replace: false});
             try {
               tagExport.doCommand(); tagMenu.hidePopup();
-              await wait(() => doc.getElementById('message').textContent.includes(command.tagTarget) && IOUtils.exists(command.tagTarget),
-                () => 'The native tag command did not export a notebook. ' + doc.getElementById('message').textContent);
+              await wait(() => savedNotebook(win.document, command.tagTarget),
+                'The native tag command did not export a notebook');
             } finally { ui.pickLocalFile = pickLocalFile; }
 
             await ui.showZoteroTags(paper.key);
@@ -335,8 +381,8 @@ async function startup({rootURI}) {
             ui.pickLocalFile = async () => ({path: command.readerTagTarget, replace: false});
             try {
               readerTagExport.doCommand();
-              await wait(() => doc.getElementById('message').textContent.includes(command.readerTagTarget) && IOUtils.exists(command.readerTagTarget),
-                () => 'The reader tag export failed. ' + doc.getElementById('message').textContent);
+              await wait(() => savedNotebook(reader._window?.document || win.document, command.readerTagTarget),
+                'The reader tag export failed');
             } finally { ui.pickLocalFile = pickLocalFile; }
             for (const popup of reader._popupset.querySelectorAll('menupopup')) popup.hidePopup();
             win.Zotero_Tabs.select('zotero-pane');
@@ -352,7 +398,7 @@ async function startup({rootURI}) {
             ui.pickLocalFile = async () => ({path: command.inkTarget, replace: false});
             try {
               has(await itemCommands([inkPDF]), 'Generate Word notebook…').doCommand();
-              await wait(() => doc.getElementById('message').textContent.includes(command.inkTarget) && IOUtils.exists(command.inkTarget),
+              await wait(() => savedNotebook(win.document, command.inkTarget),
                 'The ink screenshot did not export to Word');
             } finally { ui.pickLocalFile = pickLocalFile; }
 
@@ -432,7 +478,7 @@ async function startup({rootURI}) {
               throw Error(message);
             };
             const papers = [];
-            for (const [index, tag] of ['read', 'unread', '', ''].entries()) {
+            for (const [index, tag] of ['read', 'unread', '', '', ''].entries()) {
               const item = new Zotero.Item('journalArticle');
               item.libraryID = Zotero.Libraries.userLibraryID;
               item.setField('title', 'Reading status example ' + index);
@@ -473,6 +519,7 @@ async function startup({rootURI}) {
               for (const [key, symbol, label] of [
                 [readKey, '○', 'Read'], [readKey, '●', 'Unread'], [readKey, '—', 'No reading status set'],
                 [syncKey, '✓', 'Synced with reMarkable at the last check'],
+                [syncKey, '◇', 'Not linked to reMarkable'],
                 [syncKey, 'Ⅱ', 'Sync with reMarkable is paused for this paper'],
                 [syncKey, '↻', 'Waiting for the first sync to complete'],
                 [syncKey, '!', 'The reMarkable link for this paper needs attention'],
