@@ -20,7 +20,7 @@ from .remarkable_cloud import CloudItem, CloudError, atomic_write
 from .remarkable_pdf import annotated_pdf, BARE_PDF_RENDER_REVISION, RENDER_REVISION, UnsupportedAnnotations
 from .remarkable_sources import save_source_bundle, source_bundle, source_info
 from .zotero_pilot import (AuthorizationRequired, Ledger, Paper, PilotError,
-                           TransportInterrupted, publish, stable_key, marker)
+                            TransportInterrupted, publish, stable_key, marker, managed_note)
 
 
 class BridgeState(Ledger):
@@ -244,9 +244,10 @@ def annotation_render_id(fingerprint, *, group_highlights=False, handwriting_car
 
 
 class Bridge:
-    def __init__(self, zotero, cloud, state, zotero_root, cloud_root, *, saved_annotations=None, review_policy=None, follow_changes=False, progress=None, exclusions=None, file_digests=None, selected_documents=None):
+    def __init__(self, zotero, cloud, state, zotero_root, cloud_root, *, saved_annotations=None, review_policy=None, follow_changes=False, progress=None, exclusions=None, file_digests=None, selected_documents=None, cloud_catalog=None):
         self.selected_documents = None if selected_documents is None else frozenset(selected_documents)
         self.file_digests = file_digests if file_digests is not None else {}
+        self.cloud_catalog = cloud_catalog
         self.zot, self.cloud, self.state = zotero, cloud, state
         self.zroot, self.croot = zotero_root, str(uuid.UUID(cloud_root))
         # An optional selected-paper transcript provider can reuse saved Notable
@@ -302,7 +303,7 @@ class Bridge:
         saved_maps = self.state.read('folders', {self.zroot: {'cloud': self.croot, 'root': True}})
         collections = sync_collections(self.zot, saved_maps)
         self.progress('Checking reMarkable’s current file list…')
-        catalog = self.cloud.library()
+        catalog = self.cloud.library() if self.cloud_catalog is None else list(self.cloud_catalog)
         confirmed = self.state.read('folder_blocks', {}).get('confirmed', {})
         scoped = self.selected_documents is not None
         scope_conflicts = {key for key, link in saved_maps.items() if link.get('pending')} if scoped else set()
@@ -651,7 +652,7 @@ class Bridge:
             for attachment in self.zot.children(parent["key"]):
                 if (attachment.get("itemType") != "attachment" or attachment.get("deleted")
                         or attachment.get("contentType") != "application/pdf"
-                        or "Notable pilot:" in attachment.get("note", "")):
+                        or managed_note(attachment.get("note", ""))):
                     continue
                 source_key = attachment["key"]
                 if source_key in self.exclusions['sources']:

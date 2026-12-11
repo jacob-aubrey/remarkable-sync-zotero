@@ -4,12 +4,13 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from note_organizer.zotero_worker import Worker, file_sha
 from note_organizer.zotero_review import ReviewStore
 from note_organizer.zotero_pilot import PilotError
+from note_organizer.zotero_sync_cache import CachedCloud
 from note_organizer.remarkable_cloud import CloudError
 from tests.test_cloud_outbox import MemoryCloud, pdf_bytes
 from tests.test_zotero_bridge import BridgeZotero
@@ -131,6 +132,52 @@ class WorkerTests(unittest.TestCase):
                  patch.object(self.worker, 'cloud', side_effect=AssertionError('Invalid selection reached the cloud')):
                 with self.assertRaises(PilotError):
                     self.worker.sync_selected(targets, connection)
+
+    def test_incremental_sync_reuses_restart_checkpoint_and_processes_only_the_changed_tablet_paper(self):
+        self.zot.server_id = 'fixture-zotero'
+        self.zot.sync_version = Mock(return_value=10)
+
+        def adapter():
+            client = CachedCloud(self.cloud.device_token, catalog_path=self.root / 'catalog.json')
+            client.get = Mock(wraps=self.cloud.get)
+            client.put = self.cloud.put
+            return client
+
+        first = adapter()
+        self.worker.cloud_factory = lambda: first
+        self.worker.config['automatic'] = True
+        self.worker.save()
+        papers = [self.cloud.upload_pdf(pdf_bytes(), name, self.croot.id, str(uuid.uuid4()), self.croot.id)
+                  for name in ('First paper', 'Other paper')]
+        self.worker.sync()
+        for review in self.worker.review.rows():
+            name = next(paper.name for paper in papers if paper.id == review['identity'])
+            self.worker.approve(review['id'], review['digest'], name + '.pdf', name, 'journal_article', 'ROOT2345')
+        self.worker.sync()
+
+        restarted = adapter()
+        worker = Worker(self.worker.directory, zotero_factory=lambda: self.zot, cloud_factory=lambda: restarted)
+        with patch.object(worker, '_catalog', side_effect=AssertionError('Unexpected library scan')):
+            self.assertTrue(worker.sync(automatic=True)['sync_unchanged'])
+            self.assertEqual(restarted.get.call_count, 1)
+            self.assertTrue(restarted.get.call_args.args[0].endswith('/v4/root'))
+            changed = self.cloud.update_item(papers[0].id, expected_hash=papers[0].hash,
+                                             tags=['tablet update'], scope_id=self.croot.id)
+            restarted.get.reset_mock()
+            with patch.object(restarted, 'pdf_bundle', wraps=restarted.pdf_bundle) as bundle:
+                result = worker.sync(automatic=True)['status']['result']
+            self.assertEqual(result['scope'], 'changed')
+            self.assertEqual(result['selected_documents'], [changed.id])
+            self.assertEqual([call.args[0].id for call in bundle.call_args_list], [changed.id])
+            self.assertEqual([call.args[1] for call in restarted.get.call_args_list
+                              if len(call.args) > 1 and call.args[1].endswith('.docSchema')],
+                             ['root.docSchema', changed.id + '.docSchema'])
+            self.assertEqual(worker.state.read('documents')[changed.id]['revision'], changed.hash)
+
+        self.zot.sync_version.return_value += 1
+        with patch.object(worker, '_catalog', wraps=worker._catalog) as full:
+            self.assertNotIn('sync_unchanged', worker.sync(automatic=True))
+            self.assertEqual(full.call_count, 1)
 
     def test_missing_citation_keeps_existing_readable_filename_without_guessing_fields(self):
         path = self.root / 'Gunaseelan_et_al_Advanced_Science_2024.pdf'

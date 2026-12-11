@@ -33,7 +33,7 @@ BRANCH = """
             response.result = await ui.rpc('recheck_review');
             const info = ui.processTrace(ui.process);
             response.runtime = {id: info.runtime_id, executable_md5: info.executable_md5};
-            const executable = PathUtils.join(ui.statePath, 'runtime', info.runtime_id, 'notable-worker.exe');
+            const executable = PathUtils.join(ui.statePath, 'runtime', info.runtime_id, 'remarkable-sync-worker.exe');
             response.actualExecutableMD5 = await Zotero.Utilities.Internal.md5Async(executable);
           }
           else if (command.action === 'trash_spare_fixture') {
@@ -139,7 +139,7 @@ def deleted_source_checks(client, root, checked):
         result = executed['result']
         with zipfile.ZipFile(root / 'profile/extensions/notable-companion@local.invalid.xpi') as archive:
             manifest = json.loads(archive.read('runtime-manifest.json'))
-        executable = next(entry for entry in manifest['files'] if entry['path'] == 'notable-worker.exe')
+        executable = next(entry for entry in manifest['files'] if entry['path'] == 'remarkable-sync-worker.exe')
         assert executed['runtime']['id'] == manifest['id']
         assert executed['runtime']['executable_md5'] == executable['md5'] == executed['actualExecutableMD5']
         execution = {'mode': 'bundled-frozen-worker', 'runtime_id': manifest['id'],

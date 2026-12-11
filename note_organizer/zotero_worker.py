@@ -20,18 +20,23 @@ import time
 import traceback
 import uuid
 
-from .remarkable_cloud import CloudClient, CloudError, TokenVault, atomic_write
+from .remarkable_cloud import CloudError, TokenVault, atomic_write
 from .zotero_bridge import (Bridge, BridgeState, descendants, folder_blocked_papers, sync_collections,
                             sync_folder_scope, zotero_folder_inventory)
-from .zotero_pilot import AuthorizationRequired, LocalZotero, PilotBusy, PilotError, TransportInterrupted, stable_key
+from .zotero_pilot import (SOURCE_PREFIX, AuthorizationRequired, LocalZotero, PilotBusy, PilotError, TransportInterrupted,
+                            has_original_source, managed_note, owns_attachment, stable_key)
 from .zotero_review import (ReviewStore, fingerprint, cloud_change_intent,
                             cloud_change_done)
+from .zotero_sync_cache import CachedCloud, catalog_revisions
 from . import zotero_connections as connections
 
 
 REVIEW_GUIDANCE_VERSION = 2
 PAPER_REVIEW_KINDS = frozenset({'zotero', 'inbox', 'cloud'})
 MANAGED_INBOX_SOURCE = 'This attachment is managed by reMarkable Sync. Check its connection in Linked papers before trying to file it.'
+RECONCILE_INTERVAL = 30 * 60
+VERIFY_INTERVAL = 24 * 60 * 60
+SYNC_CHECKPOINT = "sync_checkpoint_v1"
 
 
 def review_guidance_ready(payload):
@@ -374,8 +379,9 @@ class Worker:
         if not token:
             raise PilotError("Pair reMarkable from Setup first.")
         if self.cloud_client is None or self.cloud_client.device_token != token:
-            self.cloud_client = CloudClient(token, cache_dir=self.directory / "blobs", stop=self.stop,
-                                            progress=self.progress, trace=self.trace.event)
+            self.cloud_client = CachedCloud(token, catalog_path=self.directory / "tablet-catalog.json",
+                                            cache_dir=self.directory / "blobs", stop=self.stop, trace=self.trace.event)
+        self.cloud_client.progress = self.progress
         return self.cloud_client
 
     def runtime_health(self, optional=False):
@@ -1256,7 +1262,7 @@ class Worker:
                 raise InterruptedError('Sync stopped')
             record = attachment['data']
             if (Path(attachment['path']).suffix.lower() != '.pdf' or record['key'] in managed
-                    or 'Notable pilot:' in record.get('note', '')):
+                    or managed_note(record.get('note', ''))):
                 continue
             try:
                 digest = observed_digest(attachment['path'], self.file_digests)
@@ -1309,7 +1315,7 @@ class Worker:
             homes = set(parent.get('collections', []))
             if homes & old_collections and not homes & active:
                 continue
-            if record["key"] in managed_sources or "Notable pilot:" in record.get("note", ""):
+            if record["key"] in managed_sources or managed_note(record.get("note", "")):
                 continue
             self.progress(f'Checking Zotero file {number} of {len(native["attachments"])}: {path.name}')
             try:
@@ -1534,7 +1540,7 @@ class Worker:
                 inventory = client.review_action("inventory", {"parent": link["parent"]})["inventory"]
                 self.review.confirm_deleted(item, link, attachment=key, parent=link["parent"], inventory=inventory)
                 self.review.retire_conflict(identity)
-        return native
+        return native, catalog
 
     def refresh_review_policy(self, client, catalog=None, *, rows=None, cancelled=None, expected=None):
         from .zotero_bulk import review_policy
@@ -1709,7 +1715,7 @@ class Worker:
                             self.catalog_issues.append({'cloud': '', 'attachment': key,
                                 'title': row['payload'].get('title', 'Saved Zotero attachment'), 'reason': str(error)})
                     continue
-                if key in managed or 'Notable pilot:' in record.get('note', ''):
+                if key in managed or managed_note(record.get('note', '')):
                     source_checks[key] = ('managed', MANAGED_INBOX_SOURCE)
                 if key in source_checks:
                     availability, error = source_checks[key]
@@ -1812,7 +1818,7 @@ class Worker:
                             payload.update(evidence)
                             raise PilotError(evidence['local_recheck_error'])
                         data = native['data']
-                        if 'Notable pilot:' in data.get('note', '') or self._source_has_recorded_link(row['identity']):
+                        if managed_note(data.get('note', '')) or self._source_has_recorded_link(row['identity']):
                             payload.update(source_removed=False, source_availability='managed')
                             raise PilotError(MANAGED_INBOX_SOURCE)
                         parent_key = data.get('parentItem', '')
@@ -2154,8 +2160,45 @@ class Worker:
             identities.add(identity)
         return self.sync(verify=True, monitor_inbox=False, selected_documents=identities)
 
+    def _load_file_observations(self):
+        if getattr(self, "_digest_directory", None) != self.state.directory:
+            saved = self.state.read("file_observations", {})
+            self.file_digests = {tuple(signature): digest for signature, digest in saved.get("files", [])}
+            self._last_digest_verification = saved.get("verified_at", 0)
+            self._digest_directory = self.state.directory
+
+    def _sync_evidence(self, client, cloud):
+        if not hasattr(client, "sync_version") or not hasattr(cloud, "root_revision"):
+            return None
+        version = client.sync_version()
+        if version is None:
+            return None
+        return {"zotero": [client.server_id, version], "account": cloud.account,
+                "settings": fingerprint({key: value for key, value in self.config.items()
+                                         if key not in {"sync_paused", "automatic"}}),
+                "reviews": self.review.revision(), "cloud": cloud.root_revision()}
+
+    def _checked_sync(self, previous):
+        if self.stop.is_set():
+            raise InterruptedError('Sync stopped')
+        checked = time.time()
+        self.collections = previous["collections"]
+        self.state.write("last_sync_at", checked)
+        status = previous["status"]
+        self.last = {**status, "updated": checked, "message": status["message"] if status["state"] != "ready"
+                     else "Zotero and reMarkable are up to date."}
+        self.trace.event("sync_unchanged")
+        return {**self.status(), "sync_unchanged": True}
+
+    def _save_sync_checkpoint(self, evidence, catalog, last_full):
+        if evidence is not None and not self.stop.is_set():
+            status = {**self.last, "result": {**self.last["result"], "actions": []}}
+            self.state.write(SYNC_CHECKPOINT, {"evidence": {**evidence, "reviews": self.review.revision()},
+                             "catalog": catalog_revisions(catalog), "last_full": last_full,
+                             "collections": self.collections, "status": status})
+
     def sync(self, automatic=False, verify=False, monitor_inbox=True, selected_documents=None):
-        scoped = selected_documents is not None
+        manual_scope = scoped = selected_documents is not None
         if not self.config.get("tablet_root"):
             return self.status()
         if self.pause_pending.is_set():
@@ -2166,11 +2209,11 @@ class Worker:
             self.config['sync_paused'] = False
             self.save()
         self._begin_operation()
+        self._load_file_observations()
         # Periodically establish fresh byte evidence even when file stats agree.
-        if verify or time.time() - getattr(self, '_last_digest_verification', 0) > 86400:
+        if verify or not 0 <= time.time() - self._last_digest_verification < VERIFY_INTERVAL:
             self.file_digests.clear()
-            if not scoped:
-                self._last_digest_verification = time.time()
+            verify = True
         started_trace = self.trace.operation is None
         if started_trace:
             self.trace.start("sync")
@@ -2201,14 +2244,39 @@ class Worker:
         try:
             # Handwriting recognition is optional and must not prevent the
             # normal sync from starting when its separate environment is absent.
+            if not manual_scope:
+                self.progress('Checking Zotero and reMarkable for changes…')
             client = self.zotero()
             cloud = self.cloud()
+            evidence = None if manual_scope else self._sync_evidence(client, cloud)
+            catalog = None
+            previous = self.state.read(SYNC_CHECKPOINT, {}) if evidence is not None else {}
+            if (previous and not verify and 0 <= time.time() - previous["last_full"] < RECONCILE_INTERVAL
+                    and {**evidence, "cloud": previous["evidence"]["cloud"]} == previous["evidence"]):
+                if evidence["cloud"] == previous["evidence"]["cloud"]:
+                    return self._checked_sync(previous)
+                catalog = cloud.library()
+                evidence["cloud"] = cloud.catalog_revision
+                before, after = previous["catalog"], catalog_revisions(catalog)
+                changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+                links = self.state.read("documents", {})
+                # Additions, removals, moves, and folder changes still use reconciliation.
+                if changed and all(key in before and key in after and before[key][1:] == after[key][1:]
+                                   and links.get(key, {}).get("revision") == before[key][0]
+                                   and links[key].get("view_key") and links[key].get("uploaded")
+                                   and not links[key].get("unavailable") for key in changed):
+                    scoped = True
+                    selected_documents = changed
+            if evidence is not None or manual_scope:
+                self.state.write(SYNC_CHECKPOINT, {})
             if not scoped:
                 self.trace.event("stage", name="cleaning_intake")
                 self.cleanup_intake(client)
                 self.trace.event("stage", name="cataloging_sources")
                 self.progress('Checking new papers and existing links…')
-                self._catalog(client, cloud)
+                _, catalog = self._catalog(client, cloud)
+                if evidence is not None:
+                    evidence["cloud"] = cloud.catalog_revision
                 if self.stop.is_set():
                     raise InterruptedError('Sync stopped')
                 self.trace.event("stage", name="refreshing_review_policy")
@@ -2221,7 +2289,7 @@ class Worker:
             excluded['documents'].update(issue['cloud'] for issue in catalog_issues if issue.get('cloud'))
             result = Bridge(client, cloud, self.state, self.config["zotero_root"], self.config["tablet_root"], review_policy=self.review, follow_changes=True,
                             progress=self.progress, exclusions=excluded, file_digests=self.file_digests,
-                            selected_documents=selected_documents).run(apply=True)
+                             selected_documents=selected_documents, cloud_catalog=catalog if scoped else None).run(apply=True)
             catalog_failures = {row['cloud'] for row in catalog_issues}
             result['review'] = catalog_issues + [row for row in result['review'] if row.get('cloud') not in catalog_failures]
             links = self.state.read('documents', {})
@@ -2249,15 +2317,27 @@ class Worker:
             result['partial_indexes'] = partial_indexes
             if scoped:
                 selected_review = list(result['review'])
-                previous = self.last.get('result', {}).get('review', [])
-                result['review'] = [issue for issue in previous if issue.get('cloud') not in selected_documents] + selected_review
-                result['scope'] = 'selected'
+                old_status = self.last if manual_scope else previous["status"]
+                old_review = old_status.get('result', {}).get('review', [])
+                result['review'] = [issue for issue in old_review if issue.get('cloud') not in selected_documents] + selected_review
+                result['scope'] = 'selected' if manual_scope else 'changed'
                 result['selected_documents'] = sorted(selected_documents)
                 completed_at = time.time()
                 message = ('Selected PDF sync finished. Review the selected links that need attention.' if selected_review
                            else f'Synced {len(selected_documents)} selected {"PDF" if len(selected_documents) == 1 else "PDFs"} with reMarkable.')
+                if not manual_scope:
+                    message = ('Sync finished — some links need attention' if result['review'] else 'Sync finished')
+                    if old_status['state'] == 'needs_review' and old_status['message'] != 'Sync finished — some links need attention':
+                        message = old_status['message']
                 self.last = {'state': 'needs_review' if result['review'] else 'ready', 'message': message,
                              'updated': completed_at, 'result': result}
+                if not manual_scope:
+                    if old_status['state'] == 'needs_review' and (self.review.rows() or self.review.deletions()
+                            or self.review.local_deletions() or result.get('folder_issues')):
+                        self.last['state'] = 'needs_review'
+                    self.collections = previous["collections"]
+                    self.state.write("last_sync_at", completed_at)
+                    self._save_sync_checkpoint(evidence, catalog, previous["last_full"])
                 return self.status()
             from .zotero_bulk import library_index
             indexed, _ = library_index(native_catalog, cancelled=self.stop.is_set, cache=self.file_digests)
@@ -2269,7 +2349,7 @@ class Worker:
                     record = value['data']
                     parent = record.get('parentItem')
                     if (not parent or parent == link.get('parent') or record.get('contentType') != 'application/pdf'
-                            or record['key'] == link['view_key'] or 'Notable pilot:' in record.get('note', '')):
+                            or record['key'] == link['view_key'] or managed_note(record.get('note', ''))):
                         continue
                     key = (record['key'], identity)
                     candidates[key] = {'attachment': record['key'], 'parent': parent, 'cloud': identity, 'digest': link['baseline'],
@@ -2284,6 +2364,12 @@ class Worker:
                        'Sync finished — some links need attention' if result['review'] else 'Sync finished')
             self.last = {"state": "needs_review" if self.review.rows() or self.review.deletions() or self.review.local_deletions()
                          or result['review'] or folder_count else "ready", "message": message, "updated": completed_at, "result": result}
+            if verify and not self.stop.is_set():
+                self._last_digest_verification = completed_at
+            if not self.stop.is_set():
+                self.state.write("file_observations", {"verified_at": self._last_digest_verification,
+                                                       "files": list(self.file_digests.items())})
+            self._save_sync_checkpoint(evidence, catalog, completed_at)
             self.trace.event("sync_result", actions=len(result.get("actions", [])),
                              reviews=len(result.get("review", [])), partial_indexes=partial_indexes)
             return self.status()
@@ -2396,7 +2482,7 @@ class Worker:
                         or source_record.get('itemType') != 'attachment'
                         or source_record.get('parentItem', '') != expected_parent):
                     raise PilotError('The source attachment or its reference changed. Recheck Zotero before filing.')
-                if 'Notable pilot:' in source_record.get('note', '') or self._source_has_recorded_link(row['identity']):
+                if managed_note(source_record.get('note', '')) or self._source_has_recorded_link(row['identity']):
                     raise PilotError(MANAGED_INBOX_SOURCE)
                 if expected_parent:
                     current_parent = client.get('item', expected_parent)
@@ -2635,9 +2721,8 @@ class Worker:
                         from .zotero_pilot import reparent_attachment
                         reparent_attachment(client, view['key'], parent)
                         view = client.get('item', view['key'])
-                        source_note = 'Notable source attachment: ' + source
-                        if source_note not in view.get('note', ''):
-                            view['note'] = view.get('note', '') + '<p>' + source_note + '</p>'
+                        if not has_original_source(view.get('note', ''), source):
+                            view['note'] = view.get('note', '') + '<p>' + SOURCE_PREFIX + source + '</p>'
                         client.update(view)
                     links[item.id] = {**previous, "origin": "zotero", "source_key": source, "parent": parent, "collection": collection,
                         "baseline": digest, "uploaded": True, "name": Path(filename).stem, "tablet_parent": destination}
@@ -2795,11 +2880,10 @@ class Worker:
                 # parent repair cannot adopt an independently reassigned PDF.
                 note = record.get('note', '')
                 ownership = marker(bridge.namespace, identity)
-                if (record.get('linkMode') != 'imported_file' or ownership not in note
-                        or any(value != ownership for value in re.findall(r'Notable pilot: [a-f0-9]{64}', note))):
+                if record.get('linkMode') != 'imported_file' or not owns_attachment(note, ownership):
                     raise PilotError('The connected tablet PDF changed ownership or storage mode. Restore its managed attachment before repairing.')
                 source = link.get('source_key')
-                if source and source != key and ('Notable source attachment: ' + pdfs[source]) not in note:
+                if source and source != key and not has_original_source(note, pdfs[source]):
                     raise PilotError('The tablet view’s original source ownership changed. Restore its source attachment link before repairing.')
                 expected = publication.get('md5')
                 if (expected and expected != md5) or (not expected and sha != link['baseline']):
@@ -3542,6 +3626,12 @@ class Worker:
             raise PilotError("Unsupported plugin request.")
         if method not in {'status', 'pause_sync', 'preview_disconnect', 'runtime_health', 'scan_inbox'}:
             self._begin_operation()
+        if method in {'pair', 'connect', 'disconnect_folder', 'confirm_folder_change', 'approve_routine',
+                      'approve', 'delete_decision', 'resolve_conflict', 'link', 'local_delete_decision',
+                      'move_link', 'import_library', 'retry_bulk', 'repair_link', 'queue_filename_cleanup',
+                      'cancel_filename_cleanup', 'undo_filename_cleanup', 'apply_tag_edit', 'set_page_tags',
+                      'combine_tag_copies', 'remove_unavailable_page_tags', 'maintenance'}:
+            self.state.write(SYNC_CHECKPOINT, {})
         return getattr(self, method)(**params)
 
     def local_check(self, method, params):

@@ -1,5 +1,5 @@
 // Exercise the actual controller against timer/window races without waiting
-// five minutes or touching a profile, network connection, or library.
+// a minute or touching a profile, network connection, or library.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -25,13 +25,13 @@ async function fire() {
 async function main() {
   ui.schedule(5000);
   assert.equal(timers.get(ui.timer).delay, 5000);
-  ui.view = {closed: false};
+  ui.view = null;
   await fire();
   assert.equal(calls.length, 1);
   assert.equal(calls[0][1].automatic, true);
-  assert.equal(timers.get(ui.timer).delay, 1800000);
-  now += 200000; ui.schedule();
-  assert.equal(timers.get(ui.timer).delay, 1600000, 'An unrelated action keeps the original 30-minute deadline');
+  assert.equal(timers.get(ui.timer).delay, 60000, 'The closed workspace still checks every minute');
+  now += 20000; ui.schedule();
+  assert.equal(timers.get(ui.timer).delay, 40000, 'An unrelated action keeps the original deadline');
   ui.busy = true;
   await fire();
   assert.equal(calls.length, 1, 'A local check keeps the single writer');
@@ -39,6 +39,8 @@ async function main() {
   ui.busy = false;
   await fire();
   assert.equal(calls.length, 2);
+  ui.observeReviewChange('modify', 'collection-item');
+  assert.equal(timers.get(ui.timer).delay, 3000, 'A native edit brings the next check forward');
   ui.schedule(1000);
   assert.equal(timers.get(ui.timer).delay, 1000, 'A completed filing brings the next check forward');
   const oldCallback = timers.get(ui.timer).callback;
@@ -51,7 +53,7 @@ async function main() {
   ui.schedule(); assert.equal(ui.timer, null);
   ui.latest.config.automatic = true;
   ui.failures = 2;
-  ui.schedule(1000); assert.equal(timers.get(ui.timer).delay, 600000);
+  ui.schedule(1000); assert.equal(timers.get(ui.timer).delay, 120000);
   ui.stopped = true; ui.schedule(); assert.equal(timers.size, 0);
 
   ui.action = action; ui.view = null; ui.stopped = false; ui.failures = 0;
@@ -81,7 +83,7 @@ async function main() {
   complete('paused'); await manualCheck;
   assert.equal(ui.latest.config.sync_paused, false, 'A workspace pause keeps automatic sync enabled');
   assert.equal(ui.syncControlLabel(), 'Resume sync');
-  assert.equal(timers.get(ui.timer).delay, 1800000);
+  assert.equal(timers.get(ui.timer).delay, 60000);
 
   const automaticCheck = fire();
   assert.equal(ui.syncControlLabel(), 'Pause sync', 'The next automatic check exits the temporary pause');

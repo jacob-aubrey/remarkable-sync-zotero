@@ -494,14 +494,23 @@ async function main() {
     assert.equal(ui.view.closed, true, 'Closing the last library window closes the workspace');
   }
   {
-    let registration, refreshes = 0;
-    const {context} = fixture({Zotero: {Libraries: {userLibraryID: 1}, ItemTreeManager: {
-      registerColumn: option => { registration = option; return 'custom-column'; },
-      refreshColumns: () => refreshes++, unregisterColumn: key => assert.equal(key, 'custom-column'),
-    }}});
-    vm.runInContext(fs.readFileSync('zotero-support/sync-column.js', 'utf8'), context);
-    const column = context.NotableSyncColumn;
+    let refreshes = 0;
+    const registrations = new Map(), prefs = new Map([['notable.syncColumn.firstShown', true]]);
+    const {context} = fixture({Zotero: {
+      Libraries: {userLibraryID: 1},
+      ItemTreeManager: {
+        registerColumn: option => { registrations.set(option.dataKey, option); return option.dataKey; },
+        refreshColumns: () => refreshes++, unregisterColumn: key => assert.ok(registrations.delete(key)),
+      },
+      Prefs: {get: key => prefs.get(key), set: (key, value) => prefs.set(key, value)},
+      Promise: {delay: async () => {}},
+    }});
+    for (const name of ['reading-status', 'status-columns']) {
+      vm.runInContext(fs.readFileSync(`zotero-support/${name}.js`, 'utf8'), context);
+    }
+    const column = context.NotableStatusColumns;
     column.register('plugin');
+    const syncColumn = registrations.get(column.syncKey), readColumn = registrations.get(column.readKey);
     const links = [
       {parent: 'MATCH', cloud: 'received', view_key: 'PDF', revision: '1'},
       {parent: 'WAIT', cloud: 'waiting'},
@@ -511,7 +520,7 @@ async function main() {
     const status = {links, reviews: [{kind: 'conflict', payload: {type: 'paper', cloud: 'conflicted'}}]};
     column.update(status);
     column.update(status);
-    const value = (key, libraryID = 1, isRegularItem = () => true) => registration.dataProvider({key, libraryID, isRegularItem});
+    const value = (key, libraryID = 1, isRegularItem = () => true) => syncColumn.dataProvider({key, libraryID, isRegularItem});
     assert.equal(value('MATCH'), 'attention');
     assert.equal(value('WAIT'), 'pending');
     assert.equal(value('PAUSE'), 'paused');
@@ -520,7 +529,30 @@ async function main() {
     assert.equal(refreshes, 1, 'Unchanged state does not refresh the native tree');
     column.update({links});
     assert.equal(value('MATCH'), 'synced');
+
+    const reading = (tags, fields) => readColumn.dataProvider({
+      getTags: () => tags.map(tag => ({tag})), isRegularItem: () => true, ...fields,
+    });
+    assert.equal(reading(['Read']), 'read');
+    assert.equal(reading(['read', 'Unread']), 'unread');
+    assert.equal(reading(['Reading list']), 'unset');
+    assert.equal(reading(['read'], {isRegularItem: () => false}), '');
+    const columns = [{dataKey: column.readKey, hidden: true}, {dataKey: 'title'}, {dataKey: column.syncKey, hidden: true}];
+    const picker = {
+      getAsArray: () => columns,
+      toggleHidden: index => { columns[index].hidden = !columns[index].hidden; },
+      setOrder: (index, before) => columns.splice(before - Number(index < before), 0, ...columns.splice(index, 1)),
+    };
+    const window = {ZoteroPane: {itemsView: {tree: {_columns: picker}}}};
+    await column.reveal(window);
+    assert.deepEqual(columns.map(entry => entry.dataKey), ['title', column.syncKey, column.readKey]);
+    assert.equal(columns[1].hidden, true, 'Keep an existing reMarkable visibility choice');
+    assert.equal(columns[2].hidden, false);
+    columns[2].hidden = true;
+    await column.reveal(window);
+    assert.equal(columns[2].hidden, true, 'Keep subsequent Read column visibility choices');
     column.unregister();
+    assert.equal(registrations.size, 0);
   }
   {
     let releaseLaunch, exited = false, kills = 0; const writes = [];
@@ -541,7 +573,7 @@ async function main() {
     const extracted = new Set(), fetched = [];
     const child = {stdin: {write: async () => {}}, stderr: {readString: () => new Promise(() => {})},
       stdout: {readString: () => new Promise(() => {})}, wait: async () => {}, kill: async () => {}};
-    const manifest = {id: 'bundled', files: [{path: 'notable-worker.exe', md5: 'exe-hash'}, {path: '_internal/library.dll', md5: 'dll-hash'}]};
+    const manifest = {id: 'bundled', files: [{path: 'remarkable-sync-worker.exe', md5: 'exe-hash'}, {path: '_internal/library.dll', md5: 'dll-hash'}]};
     const Zotero = {Prefs: {set() {}, get: () => false}, Server: {init: async () => {}, port: 123},
       Utilities: {Internal: {md5Async: async path => {
         const affected = damage === 'corrupt-exe' && path.endsWith('.exe') || damage === 'corrupt-dll' && path.endsWith('.dll');

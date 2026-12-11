@@ -1,7 +1,6 @@
 /* Zotero owns this interface and the lifetime of the bundled worker. */
 var NotableUI = {
-  // Display names may change; the extension ID, profile directory, API paths
-  // and managed-attachment markers must keep their existing identities.
+  // The extension ID, profile directory, and API paths identify existing installs.
   name: 'reMarkable Sync for Zotero', shortName: 'reMarkable Sync',
   id: 'notable-companion@local.invalid', process: null, pending: new Map(), serial: 0,
   view: null, latest: null, busy: false, timer: null, windows: new Set(),
@@ -179,7 +178,7 @@ var NotableUI = {
       this.open();
     });
     toolbar.appendChild(button); this.windows.add(window);
-    globalThis.NotableSyncColumn?.reveal(window).catch(error => Zotero.logError(error));
+    globalThis.NotableStatusColumns?.reveal(window).catch(error => Zotero.logError(error));
     if (this.latest) this.badge();
   },
   detach(window) {
@@ -265,8 +264,8 @@ var NotableUI = {
       catch (_) { throw new Error('This development build has no bundled helper. Install the complete ' + this.name + ' package.'); }
       const directory = PathUtils.join(this.statePath, 'runtime', manifest.id);
       const marker = PathUtils.join(directory, 'ready.json');
-      const executable = PathUtils.join(directory, 'notable-worker.exe');
-      const executableManifest = manifest.files.find(file => file.path === 'notable-worker.exe');
+      const executable = PathUtils.join(directory, 'remarkable-sync-worker.exe');
+      const executableManifest = manifest.files.find(file => file.path === 'remarkable-sync-worker.exe');
       runtimeIdentity = {runtime_id: manifest.id, executable_md5: executableManifest?.md5};
       for (const file of manifest.files) {
         if (file.path.includes('..') || file.path.startsWith('/') || file.path.includes('\\')) throw new Error('Invalid packaged runtime path');
@@ -293,7 +292,7 @@ var NotableUI = {
         await IOUtils.writeUTF8(marker, JSON.stringify({id: manifest.id}));
         this.repairRuntime = false;
       }
-      command = PathUtils.join(directory, 'notable-worker.exe'); args = [];
+      command = PathUtils.join(directory, 'remarkable-sync-worker.exe'); args = [];
     }
     this.message('Starting the background helper…');
     this.recordTransport('helper_starting', runtimeIdentity);
@@ -664,6 +663,10 @@ var NotableUI = {
     return this.reviewUpgradePromise;
   },
   observeReviewChange(event, type) {
+    if (!this.busy && ['collection', 'item', 'collection-item', 'item-tag', 'tag', 'trash'].includes(type)
+        && ['add', 'modify', 'delete', 'trash', 'move', 'remove'].includes(event)) {
+      this.schedule(3000);
+    }
     if (['item', 'collection-item'].includes(type) && ['add', 'modify', 'delete', 'trash', 'move', 'remove'].includes(event)) {
       this.zoteroInboxDirty = true;
     }
@@ -872,7 +875,7 @@ var NotableUI = {
   },
   badge() {
     this.applyKeywordUpdates();
-    globalThis.NotableSyncColumn?.update(this.latest);
+    globalThis.NotableStatusColumns?.update(this.latest);
     const count = (this.latest?.reviews || []).filter(row => row.kind === 'conflict' || !row.payload.routine).length
       + (this.latest?.bulk?.rows || []).filter(row => row.issues.length && row.status !== 'dismissed').length
       + (this.latest ? this.syncDecisionCount() : 0);
@@ -1024,11 +1027,10 @@ var NotableUI = {
       this.syncDue = null; return;
     }
     const now = Date.now();
-    // Ordinary automatic checks wait 30 minutes after the previous check.
-    // Retain a shorter exponential retry only after failures.
+    // Check revisions once a minute. Retry connection failures with backoff.
     this.syncDue ??= now + (!this.failures
-      ? 1800000
-      : Math.min(900000, 300000 * 2 ** Math.min(this.failures - 1, 2)));
+      ? 60000
+      : Math.min(900000, 60000 * 2 ** Math.min(this.failures - 1, 4)));
     if (sooner != null && !this.failures) this.syncDue = Math.min(this.syncDue, now + sooner);
     const delay = Math.max(this.syncDue - now, this.automaticAllowed() ? 0 : 1000);
     const timer = setTimeout(async () => {
@@ -1290,6 +1292,7 @@ var NotableUI = {
     if (syncing) this.badge();
     else if (!checkingInbox) this.message(detail);
     this.disable(true);
+    let unchangedSync = false;
     try {
       this.operation.onProgress?.(detail);
       const previousSyncFailure = this.syncFailure;
@@ -1297,6 +1300,7 @@ var NotableUI = {
       const previousInbox = checkingInbox ? this.inboxRows() : null;
       const result = checkingInbox ? await this.refreshInbox()
         : await this.rpc(method, method === 'sync' && (this.helperLaunch || this.launching) ? {...params, monitor_inbox: false} : params);
+      unchangedSync = !!result.sync_unchanged;
       this.adoptStatus(result.reviews ? result : await this.rpc('status'), syncing);
       if (this.operation.pauseRequested && result.status?.state === 'paused') this.syncPausedForCycle = true;
       if (result.intake_attachment) {
@@ -1304,14 +1308,14 @@ var NotableUI = {
         if (this.inboxReferenceSelection?.id === reference) this.inboxReferenceSelection.attachment = key;
         this.zoteroInboxDirty ||= result.native_files_settling;
       }
-      if (['sync', 'sync_selected', 'set_page_tags', 'apply_tag_edit', 'combine_tag_copies', 'remove_unavailable_page_tags'].includes(method)) {
+      if (!unchangedSync && ['sync', 'sync_selected', 'set_page_tags', 'apply_tag_edit', 'combine_tag_copies', 'remove_unavailable_page_tags'].includes(method)) {
         this.tagSyncRevision = (this.tagSyncRevision || 0) + 1;
       }
       if (syncing && !this.operation.stopping) {
         this.failures = 0;
         this.syncFailure = '';
       }
-      this.refreshCollectionNames();
+      if (!unchangedSync) this.refreshCollectionNames();
       if (result.review_recheck) {
         this.reviewRecheck = result.review_recheck;
         if (reviewChangeSerial === (this.reviewChangeSerial || 0)) this.reviewStale = !!result.review_recheck.retry_ids?.length;
@@ -1328,7 +1332,7 @@ var NotableUI = {
         this.paperSearch = null; this.tagSearch = null; this.syncDue = null; this.failures = 0; this.syncFailure = '';
       }
       this.badge();
-      const refreshView = syncing ? ['review', 'inbox', 'library', 'sync-review', 'links'].includes(this.tab) : render;
+      const refreshView = syncing ? !unchangedSync && ['review', 'inbox', 'library', 'sync-review', 'links'].includes(this.tab) : render;
       if (refreshView && this.view && !this.view.closed) {
         if (syncing && this.view.document?.querySelector?.('dialog[open]')) this.inboxRenderPending = true;
         else this.render();
@@ -1370,7 +1374,7 @@ var NotableUI = {
       // A selected-paper refresh must not immediately launch an overdue full sync.
       if (scopedSync && this.syncDue != null) this.syncDue = Math.max(this.syncDue, Date.now() + 300000);
       this.schedule();
-      if (this.searchRefreshWaiting || (syncing && this.tab === 'tags')) {
+      if (this.searchRefreshWaiting || (syncing && !unchangedSync && this.tab === 'tags')) {
         this.searchRefreshWaiting = false;
         this.scheduleSearchRefresh();
       }

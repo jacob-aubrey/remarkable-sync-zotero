@@ -421,6 +421,76 @@ async function startup({rootURI}) {
                 'Use citation did not retain the visible DOI in the filing draft');
             } finally { Zotero.Translate.Search = OriginalSearch; }
             response.workflow = {attachment: pdf.key, citation: ui.reviewDrafts.get(row.id).citation};
+          } else if (command.action === 'status_columns') {
+            const win = Zotero.getMainWindow(), doc = win.document;
+            const wait = async (find, message) => {
+              for (let i = 0; i < 100; i++) {
+                const value = find();
+                if (value) return value;
+                await Zotero.Promise.delay(50);
+              }
+              throw Error(message);
+            };
+            const papers = [];
+            for (const [index, tag] of ['read', 'unread', '', ''].entries()) {
+              const item = new Zotero.Item('journalArticle');
+              item.libraryID = Zotero.Libraries.userLibraryID;
+              item.setField('title', 'Reading status example ' + index);
+              if (tag) item.addTag(tag);
+              await item.saveTx();
+              papers.push(item);
+            }
+            const headers = () => [...doc.querySelectorAll('.virtualized-table-header .cell')];
+            const columnHeader = suffix => headers().find(cell =>
+              [...cell.classList].some(name => name.endsWith(suffix)));
+            const sync = await wait(() => columnHeader('remarkable-sync-status'), 'The reMarkable column is missing');
+            const read = await wait(() => columnHeader('remarkable-reading-status'), 'The Read column is missing');
+            if (headers().indexOf(read) !== headers().indexOf(sync) + 1) {
+              throw Error('The Read column is not immediately after reMarkable');
+            }
+            const checkTooltip = (target, label) => {
+              target.dispatchEvent(new win.MouseEvent('mouseover', {bubbles: true}));
+              if (target.closest('[title]')?.title !== label) throw Error('Missing tooltip: ' + label);
+            };
+            for (const [header, label] of [[sync, 'reMarkable sync status'], [read, 'Reading status']]) {
+              const target = header.querySelector('[title]');
+              if (!target) throw Error('Missing header tooltip: ' + label);
+              checkTooltip(target, label);
+            }
+            const links = ui.latest.links;
+            const cellWith = (key, symbol) => [...doc.querySelectorAll('.row .cell.' + win.CSS.escape(key))]
+              .find(cell => cell.textContent === symbol);
+            const syncKey = [...sync.classList].find(name => name.endsWith('remarkable-sync-status'));
+            const readKey = [...read.classList].find(name => name.endsWith('remarkable-reading-status'));
+            try {
+              ui.latest.links = [
+                {parent: papers[0].key, cloud: 'test-synced', view_key: 'VIEW', revision: '1'},
+                {parent: papers[1].key, cloud: 'test-paused', paused: true},
+                {parent: papers[2].key, cloud: 'test-pending'},
+                {parent: papers[3].key, cloud: 'test-attention', unavailable: true},
+              ];
+              ui.badge();
+              for (const [key, symbol, label] of [
+                [readKey, '○', 'Read'], [readKey, '●', 'Unread'], [readKey, '—', 'No reading status set'],
+                [syncKey, '✓', 'Synced with reMarkable at the last check'],
+                [syncKey, 'Ⅱ', 'Sync with reMarkable is paused for this paper'],
+                [syncKey, '↻', 'Waiting for the first sync to complete'],
+                [syncKey, '!', 'The reMarkable link for this paper needs attention'],
+              ]) {
+                const cell = await wait(() => cellWith(key, symbol), 'Missing status: ' + label);
+                checkTooltip(cell, label);
+                if (cell.getAttribute('aria-label') !== label) throw Error('Missing accessible status: ' + label);
+              }
+              papers[1].removeTag('unread');
+              papers[1].addTag('read');
+              await papers[1].saveTx();
+              await wait(() => doc.querySelectorAll('.row .cell.' + win.CSS.escape(readKey) + '[title="Read"]').length === 2,
+                'Editing a reading tag did not update its icon');
+            } finally {
+              ui.latest.links = links;
+              ui.badge();
+              for (const item of papers) await item.eraseTx();
+            }
           } else if (command.action === 'sync_column_and_keyword_recheck') {
             await ui.refresh();
             const win = Zotero.getMainWindow();
@@ -2573,6 +2643,9 @@ def main():
             command(root, 'connect')
             command(root, 'tab', tab='review')
             checked('graphical_connect_persists_permission_without_terminal')
+            if not args.existing_fixture:
+                command(root, 'status_columns')
+                checked('native_status_columns_are_adjacent_and_keep_hover_labels')
             snapshot = native_checks(client, root, checked) if not (args.existing_fixture or args.review_scroll_checks
                          or args.review_guidance_checks or args.maintenance_checks or args.notebook_and_citation_checks or args.reader_sync_checks) else None
             if args.maintenance_checks:

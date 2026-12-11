@@ -1,4 +1,12 @@
 /* Versioned, authorized native library operations. All deletions use Trash. */
+function remarkableSyncManagedNote(note) {
+  return /(?:Managed by reMarkable Sync:|Notable pilot:)/.test(note);
+}
+
+function remarkableSyncOriginalSource(note, key) {
+  return note.includes('Original Zotero attachment: ' + key) || note.includes('Notable source attachment: ' + key);
+}
+
 async function notableItem(key) {
   if (!/^[23456789ABCDEFGHIJKLMNPQRSTUVWXYZ]{8}$/.test(key || '')) return null;
   const item = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, key);
@@ -173,7 +181,7 @@ async function notablePDFFileState(item) {
   try {
     const path = await item.getFilePathAsync();
     if (!path) return {state: 'unavailable'};
-    const managed = (item.getNote() || '').includes('Notable pilot:');
+    const managed = remarkableSyncManagedNote(item.getNote());
     const state = managed ? 'managed' : /\.pdf$/i.test(path) ? 'available' : 'unsupported';
     return {state, path};
   } catch (error) {
@@ -748,7 +756,7 @@ function notableRegisterLibraryEndpoint(Base) {
       }
       if (data.action === 'preflight_regroup') {
         const item = await notableItem(data.key);
-        if (!item || item.deleted || !item.isPDFAttachment() || !item.getNote().includes('Notable pilot:')) {
+        if (!item || item.deleted || !item.isPDFAttachment() || !remarkableSyncManagedNote(item.getNote())) {
           return reply(409, {error: 'Managed PDF unavailable'});
         }
         if (typeof data.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.sha256)) {
@@ -837,15 +845,22 @@ function notableRegisterLibraryEndpoint(Base) {
       }
       if (data.action === 'adopt') {
         const item = await notableItem(data.key);
+        const ownership = /^(?:Managed by reMarkable Sync: |Notable pilot: )([a-f0-9]{64})$/.exec(data.marker || '');
         if (!item || item.deleted || !item.isPDFAttachment() || item.parentKey !== data.parent
-            || !/^Notable pilot: [a-f0-9]{64}$/.test(data.marker || '')) return reply(409, {error: 'Source link changed'});
+            || !ownership) return reply(409, {error: 'Source link changed'});
         const path = await item.getFilePathAsync();
         if (!path || await Zotero.Utilities.Internal.md5Async(path) !== data.md5) return reply(409, {error: 'Source bytes changed'});
         const independent = item.getAnnotations().filter(a => !a.deleted && !a.annotationIsExternal).length;
         if (independent || item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE) return reply(200, {adopted: false, native: independent});
-        if (item.getNote().includes('Notable pilot:') && !item.getNote().includes(data.marker)) return reply(409, {error: 'Another managed link owns this PDF'});
-        if (!item.getNote().includes(data.marker)) {
-          item.setNote(item.getNote() + '<p>' + data.marker + '</p>');
+        const note = item.getNote();
+        const owners = [...note.matchAll(/(?:Managed by reMarkable Sync: |Notable pilot: )([a-f0-9]{64})/g)];
+        if (remarkableSyncManagedNote(note) && (!owners.length || owners.some(match => match[1] !== ownership[1]))) {
+          return reply(409, {error: 'Another managed link owns this PDF'});
+        }
+        const current = 'Managed by reMarkable Sync: ' + ownership[1];
+        const updated = owners.length ? note.replaceAll('Notable pilot: ' + ownership[1], current) : note + '<p>' + current + '</p>';
+        if (updated !== note) {
+          item.setNote(updated);
           await item.saveTx();
         }
         return reply(200, {adopted: true, native: 0});
@@ -853,13 +868,13 @@ function notableRegisterLibraryEndpoint(Base) {
       if (data.action === 'trash') {
         const parent = await notableItem(data.parent), view = await notableItem(data.attachment);
         if (!parent || !view || !parent.isRegularItem() || view.parentKey !== parent.key
-            || !view.getNote().includes('Notable pilot:')) return reply(409, {error: 'Link changed'});
+            || !remarkableSyncManagedNote(view.getNote())) return reply(409, {error: 'Link changed'});
         if (!['pdf_only', 'everything', 'remove_collections'].includes(data.choice)) return reply(400, {error: 'Choose a deletion scope'});
         const targets = data.choice === 'everything' ? [parent] : [view];
         if (data.choice === 'pdf_only' && data.source_attachment) {
             const source = await notableItem(data.source_attachment);
           if (!source || source.parentKey !== parent.key
-              || !view.getNote().includes('Notable source attachment: ' + source.key)) return reply(409, {error: 'Source link changed'});
+              || !remarkableSyncOriginalSource(view.getNote(), source.key)) return reply(409, {error: 'Source link changed'});
           targets.push(source);
         }
         if (data.choice !== 'remove_collections' && targets.every(item => item.deleted)) return reply(200, {status: 'trashed', keys: targets.map(i => i.key)});

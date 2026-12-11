@@ -19,6 +19,8 @@ In **Linked papers**, the citation, fields and tags, and full-text modes use Zot
 
 In **Tags**, type to narrow the list of tag names, then select tags to filter results as you go. Paper tags are shared with the Zotero reference. **Show Zotero tags** opens the reference’s native Tags section. Page tags are saved for individual pages of linked PDFs. Use the tag button in the PDF reader to edit paper and page tags together.
 
+In Zotero’s item list, the **Read** column shows each paper’s reading status beside the **reMarkable** sync column. Hover over either icon for its label.
+
 Inbox filing starts new papers with a removable `unread` tag alongside their keywords. In Zotero, right-click a paper or PDF and choose **Mark as read** or **Mark as unread** to switch its tag. Filter by reading status in **Linked papers**, or select the `read` or `unread` tag in Zotero.
 
 For PDFs that need a new Zotero reference, Inbox looks up a DOI or PMID found in the file’s metadata or first page. When the citation’s title matches the PDF, Inbox fills the citation, document type, and suggested filename. If citation fields are missing or incorrect, open **Citation details…**, enter a DOI or PMID, and choose **Look up citation**. Review the citation before approving filing.
@@ -35,7 +37,7 @@ Choose **Sync selected papers now** to update the linked PDFs for the selected r
 
 In an open linked PDF, right-click and choose **reMarkable Sync → Sync this PDF now**. Selected syncs show progress in the bottom-right corner of the library or reader window where you started them. Every sync refreshes an updated linked PDF in its existing reader, including its annotation sidebar, while retaining the reading page and zoom. New tablet notes appear once the tablet has uploaded them to reMarkable Cloud and the plugin receives them.
 
-The workspace’s **Sync now** button checks the whole connection and changes to **Pause sync** during the check. Once the check pauses safely, choose **Resume sync** to check again. If automatic sync is on, the next scheduled check starts on its own, normally after 30 minutes. Right-click sync keeps the workspace button’s current label.
+The workspace’s **Sync now** button checks for changes and changes to **Pause sync** during the check. Once the check pauses safely, choose **Resume sync** to check again. With automatic sync on, the plugin checks reMarkable about once a minute while Zotero is open, even with the sync workspace closed. Zotero edits can trigger an earlier check. An unchanged check skips the library scan, and periodic reconciliation detects files changed directly on disk. Right-click sync keeps the workspace button’s current label.
 
 Existing papers receive the same passage grouping as new papers: consecutive highlighted text of one color becomes one annotation. Handwriting regions include contained words and use more forgiving spacing. Annotation tags, saved note content, and old source links are preserved during regrouping, and stale image thumbnails are rebuilt before the sync is recorded as complete.
 
@@ -75,8 +77,8 @@ $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install --require-hashes -r requirements-windows.lock
 & $python tools/verify_vendored_core.py
 $env:NOTABLE_BUILD_RESOURCES = (Resolve-Path './ocr-build-resources').Path
-& $python -m PyInstaller --noconfirm --distpath build/runtime 'Notable Zotero Worker.spec'
-& $python tools/build_zotero_support.py --output dist/reMarkable-Sync-for-Zotero-0.19.44.xpi --runtime build/runtime/notable-worker.exe --verify-runtime --update-manifest
+& $python -m PyInstaller --noconfirm --distpath build/runtime 'reMarkable Sync Worker.spec'
+& $python tools/build_zotero_support.py --output dist/reMarkable-Sync-for-Zotero-0.19.49.xpi --runtime build/runtime/remarkable-sync-worker.exe --verify-runtime --update-manifest
 ```
 
 The build generates `updates.json` beside the XPI. For a release, tag the matching source, attach both files and the corresponding source to the GitHub release, and verify the downloads before publishing it as the latest release. Keep the version in the filename and the plugin manifest in sync.

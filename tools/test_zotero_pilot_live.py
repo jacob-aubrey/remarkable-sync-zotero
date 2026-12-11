@@ -140,7 +140,7 @@ def bridge_checks(client, root, checked):
     checked("bridge_desktop_PDF_and_SI_upload_to_tablet_and_return_under_existing_thesis")
     preferred_url = client.zot.item("THESIS23")["links"]["attachment"]["href"]
     preferred = preferred_url.rstrip("/").split("/")[-1]
-    assert "Notable source attachment: ATTACH23" in client.get("item", preferred).get("note", "")
+    assert "Original Zotero attachment: ATTACH23" in client.get("item", preferred).get("note", "")
     checked("normal_Zotero_parent_open_prefers_tablet_view_of_original_main_PDF")
     links = engine.state.read("folders")
     assert len(links) == 3 and len(client.collections()) >= 3

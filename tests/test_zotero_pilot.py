@@ -116,6 +116,19 @@ class ZoteroPilotTests(unittest.TestCase):
         self.assertTrue((self.ledger.directory / "versions" / old / "Current.pdf").exists())
         self.assertEqual(len(self.client.items), 2)
 
+    def test_existing_attachment_ownership_label_migrates_without_replacing_pdf(self):
+        result = self.run_publish()["papers"][0]
+        parent = self.client.items[result["reference_key"]]
+        attachment = self.client.items[result["attachment_key"]]
+        parent["extra"] = parent["extra"].replace("Managed by reMarkable Sync:", "Notable pilot:")
+        attachment["note"] = attachment["note"].replace("Managed by reMarkable Sync:", "Notable pilot:") + "<p>Saved note</p>"
+        self.client.update = Mock(side_effect=lambda record: self.client.items.update({record["key"]: copy.deepcopy(record)}))
+        updated = self.run_publish()["papers"][0]
+        self.assertEqual(updated["attachment_key"], result["attachment_key"])
+        self.assertEqual(self.client.uploads, 1)
+        self.assertIn("Managed by reMarkable Sync:", self.client.items[attachment["key"]]["note"])
+        self.assertIn("<p>Saved note</p>", self.client.items[attachment["key"]]["note"])
+
     def test_lost_upload_confirmation_recovers_without_duplicate(self):
         self.client.fail_upload = True
         with self.assertRaises(OSError):

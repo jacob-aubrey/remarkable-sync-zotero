@@ -143,7 +143,7 @@ class DiagnosticsTests(unittest.TestCase):
     def test_failed_xpi_rebuild_preserves_the_previous_package(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            worker = root / 'notable-worker.exe'
+            worker = root / 'remarkable-sync-worker.exe'
             worker.write_bytes(b'synthetic worker')
             output = build(root / 'plugin.xpi', worker)
             original = output.read_bytes()

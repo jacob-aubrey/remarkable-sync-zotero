@@ -20,6 +20,11 @@ from .remarkable_cloud import atomic_write, trace_event
 INDEX_REVISION = 2
 READER_REVISION = 2
 ZOTERO_REQUEST_TIMEOUT = 30
+MANAGED_PREFIX = "Managed by reMarkable Sync: "
+LEGACY_MANAGED_PREFIX = "Notable pilot: "
+MANAGED_MARKER = re.compile(r"(?:Managed by reMarkable Sync: |Notable pilot: )([a-f0-9]{64})")
+SOURCE_PREFIX = "Original Zotero attachment: "
+LEGACY_SOURCE_PREFIX = "Notable source attachment: "
 
 class PilotError(RuntimeError):
     pass
@@ -50,7 +55,19 @@ def stable_key(namespace, kind, identity):
 
 
 def marker(namespace, identity):
-    return "Notable pilot: " + hashlib.sha256(json.dumps([namespace, identity]).encode()).hexdigest()
+    return MANAGED_PREFIX + hashlib.sha256(json.dumps([namespace, identity]).encode()).hexdigest()
+
+
+def managed_note(note):
+    return MANAGED_PREFIX in note or LEGACY_MANAGED_PREFIX in note
+
+
+def owns_attachment(note, ownership):
+    return set(MANAGED_MARKER.findall(note)) == {ownership.removeprefix(MANAGED_PREFIX)}
+
+
+def has_original_source(note, key):
+    return SOURCE_PREFIX + key in note or LEGACY_SOURCE_PREFIX + key in note
 
 
 @dataclass(frozen=True)
@@ -320,6 +337,10 @@ class LocalZotero:
 
     def collections(self):
         return [row["data"] for row in self.zot.everything(self.zot.collections())]
+
+    def sync_version(self):
+        version = self.zot.last_modified_version()
+        return version if "last-modified-version" in self.zot.request.headers else None
 
     def collection_items(self, key):
         return [row["data"] for row in self.zot.everything(self.zot.collection_items_top(key))]
@@ -739,7 +760,7 @@ def publish(client, ledger, namespace, papers, *, apply=False, collection_key=No
         if collection_key and not root:
             raise PilotError("The selected Zotero collection is missing. It was not recreated.")
         if root and (root.get("deleted") or (not collection_key and (
-                root.get("name") != "Notable Pilot" or root.get("parentCollection")))):
+                root.get("name") not in {"Notable Pilot", "reMarkable Sync"} or root.get("parentCollection")))):
             raise PilotError("The pilot collection changed identity or location. Review it before retrying.")
         identities = [("reference", p.reference) for p in papers] + [("attachment", p.source_id) for p in papers]
         identities = {(kind, identity) for kind, identity in identities} | {("collection", "pilot")}
@@ -772,10 +793,12 @@ def publish(client, ledger, namespace, papers, *, apply=False, collection_key=No
             if adopted and (not parent or parent.get("itemType") in {"attachment", "annotation", "note"}
                             or root_key not in parent.get("collections", [])):
                 raise PilotError("An explicitly linked Zotero reference is missing or left its mapped collection.")
-            if parent and (parent.get("deleted") or (not adopted and owned not in parent.get("extra", "").splitlines())):
+            previous_ownership = LEGACY_MANAGED_PREFIX + owned.removeprefix(MANAGED_PREFIX)
+            if parent and (parent.get("deleted") or (not adopted and not
+                    {owned, previous_ownership}.intersection(parent.get("extra", "").splitlines()))):
                 raise PilotError("A pilot reference was deleted or its ownership marker changed. Review it before retrying.")
             if attachment and (attachment.get("deleted") or attachment.get("parentItem") != parent_key
-                    or marker(namespace, paper.source_id) not in attachment.get("note", "")
+                    or not owns_attachment(attachment.get("note", ""), marker(namespace, paper.source_id))
                     or attachment.get("linkMode") != "imported_file"):
                 raise PilotError("A pilot attachment was moved, deleted, or changed ownership. It was retained.")
             if state["published"] and (not parent or not attachment):
@@ -788,10 +811,16 @@ def publish(client, ledger, namespace, papers, *, apply=False, collection_key=No
             if current != wanted and attachment and client.native_annotation_count(key):
                 raise PilotError("This PDF has Zotero reader annotations. Review them before replacing its tablet view.")
             action = "create" if not attachment else "unchanged" if current == wanted else "update"
-            source_link = ("Notable source attachment: " + paper.source_attachment_key) if paper.source_attachment_key else ""
-            needs_link = bool(source_link and attachment and source_link not in attachment.get("note", ""))
-            if needs_link and "Notable source attachment:" in attachment.get("note", ""):
+            source_link = SOURCE_PREFIX + paper.source_attachment_key if paper.source_attachment_key else ""
+            old_note = attachment.get("note", "") if attachment else ""
+            needs_link = bool(source_link and attachment and not has_original_source(old_note, paper.source_attachment_key))
+            if needs_link and (SOURCE_PREFIX in old_note or LEGACY_SOURCE_PREFIX in old_note):
                 raise PilotError("The tablet view's original Zotero attachment link changed. Review its mapping.")
+            new_note = MANAGED_MARKER.sub(lambda match: MANAGED_PREFIX + match[1], old_note)
+            if paper.source_attachment_key:
+                new_note = new_note.replace(LEGACY_SOURCE_PREFIX + paper.source_attachment_key, source_link)
+            if needs_link:
+                new_note += "<p>" + source_link + "</p>"
             result = {"source_id": paper.source_id, "reference_key": parent_key,
                       "attachment_key": key, "action": action, "applied": False}
             reports.append(result)
@@ -801,7 +830,7 @@ def publish(client, ledger, namespace, papers, *, apply=False, collection_key=No
             needs_reader = (getattr(client, "can_refresh_reader", False)
                             and ledger.reader_revision(paper.source_id) != reader_token)
             if (action == "unchanged" and state["indexed_sha"] == index_token
-                    and not needs_reader and not needs_link and not upload_intent):
+                    and not needs_reader and new_note == old_note and not upload_intent):
                 expected_index = ledger.index_digest(paper.source_id)
                 if expected_index and client.index_digest(key) == expected_index:
                     result["applied"] = True
@@ -819,7 +848,7 @@ def publish(client, ledger, namespace, papers, *, apply=False, collection_key=No
                     if saved_regroup.get('attachment') == key:
                         image_replacements = saved_regroup['images']
             if not root:
-                root = client.create("collection", {"key": root_key, "name": "Notable Pilot"})
+                root = client.create("collection", {"key": root_key, "name": "reMarkable Sync"})
                 if not root:
                     raise PilotError("Pilot collection creation was not confirmed; retry this manifest.")
             ledger.collection_seen(root_key, save=True)
@@ -838,8 +867,8 @@ def publish(client, ledger, namespace, papers, *, apply=False, collection_key=No
                     + ("<p>" + source_link + "</p>" if source_link else "")})
                 if not attachment:
                     raise PilotError("Attachment creation was not confirmed; retry this manifest.")
-            elif needs_link:
-                attachment["note"] = attachment.get("note", "") + "<p>" + source_link + "</p>"
+            elif new_note != old_note:
+                attachment["note"] = new_note
                 client.update(attachment)
             if current != wanted:
                 ledger.save(paper.source_id, pending_md5=wanted)

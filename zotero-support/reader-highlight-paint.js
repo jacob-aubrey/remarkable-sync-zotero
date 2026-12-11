@@ -5,7 +5,7 @@ var NotableReaderHighlightPaint = {
   attach(reader) {
     if (!reader?.itemID) return;
     const attachment = reader._item ?? Zotero.Items.get(reader.itemID);
-    if (!attachment?.isPDFAttachment() || !attachment.getNote().includes('Notable pilot:')) return;
+    if (!attachment?.isPDFAttachment() || !/(?:Managed by reMarkable Sync:|Notable pilot:)/.test(attachment.getNote())) return;
     const internal = reader._internalReader;
     for (const view of [internal?._primaryView, internal?._secondaryView]) {
       if (view && typeof view._render === 'function' && Array.isArray(view._pages) && !this.views.has(view)) {

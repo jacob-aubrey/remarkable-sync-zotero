@@ -27,7 +27,7 @@ def validate_runtime(runtime):
     """Exercise the exact frozen imports without opening Zotero or the cloud."""
     executable = Path(runtime)
     if executable.is_dir():
-        executable = executable / 'notable-worker.exe'
+        executable = executable / 'remarkable-sync-worker.exe'
     request = {'id': 1, 'method': 'runtime_health', 'params': {'optional': True}}
     with tempfile.TemporaryDirectory(prefix='notable-runtime-health-') as state:
         result = subprocess.run([str(executable.resolve(strict=True)), '--state', state],
@@ -54,8 +54,8 @@ def build(output, runtime=None):
     if runtime:
         runtime = Path(runtime).resolve(strict=True)
         single_file = runtime.is_file()
-        executable = runtime if single_file else runtime / 'notable-worker.exe'
-        if executable.name != 'notable-worker.exe' or not executable.is_file():
+        executable = runtime if single_file else runtime / 'remarkable-sync-worker.exe'
+        if executable.name != 'remarkable-sync-worker.exe' or not executable.is_file():
             raise ValueError('The managed worker executable is missing')
         if output.is_relative_to(runtime):
             raise ValueError('Choose an XPI path outside the worker runtime.')
@@ -101,7 +101,7 @@ def build_record(output, runtime, health):
 
     root = Path(__file__).resolve().parents[1]
     runtime = Path(runtime)
-    executable = runtime / 'notable-worker.exe' if runtime.is_dir() else runtime
+    executable = runtime / 'remarkable-sync-worker.exe' if runtime.is_dir() else runtime
     worker = CArchiveReader(str(executable))
     models = {}
     for name in worker.toc:

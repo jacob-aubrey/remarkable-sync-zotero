@@ -8,7 +8,7 @@ var notablePreferredAttachments;
 var notableChrome;
 var NotableUI;
 var NotableReadingStatus;
-var NotableSyncColumn;
+var NotableStatusColumns;
 var notableImageJobs = new Map();
 
 async function startup({id, rootURI}) {
@@ -42,7 +42,7 @@ async function startup({id, rootURI}) {
       let item = await Zotero.Items.getByLibraryAndKeyAsync(Zotero.Libraries.userLibraryID, key);
       if (!item || !item.isPDFAttachment() || item.deleted) return [404, 'text/plain', 'Attachment unavailable'];
       await item.loadAllData();
-      if (!item.getNote().includes('Notable pilot:')) return [403, 'text/plain', 'Attachment is not managed by reMarkable Sync'];
+      if (!remarkableSyncManagedNote(item.getNote())) return [403, 'text/plain', 'Attachment is not managed by reMarkable Sync'];
       let all = item.getAnnotations();
       let readersRefreshed = 0;
       let native = all.filter(annotation => !annotation.annotationIsExternal && !annotation.deleted).length;
@@ -120,23 +120,23 @@ async function startup({id, rootURI}) {
   notablePreferredAttachments = async function (...args) {
     const attachments = await notableOriginalBestAttachments.apply(this, args);
     for (const attachment of attachments) await attachment.loadAllData();
-    const owned = attachment => attachment.getNote().includes('Notable pilot:');
+    const owned = attachment => remarkableSyncManagedNote(attachment.getNote());
     const original = attachments.find(attachment => !owned(attachment));
     if (!original) return attachments;
     const replacement = attachments.find(attachment => owned(attachment)
-      && attachment.getNote().includes('Notable source attachment: ' + original.key));
+      && remarkableSyncOriginalSource(attachment.getNote(), original.key));
     return replacement ? [replacement, ...attachments.filter(attachment => attachment !== replacement)] : attachments;
   };
   Zotero.Item.prototype.getBestAttachments = notablePreferredAttachments;
   Services.scriptloader.loadSubScript(rootURI + 'folder-chooser.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'ui.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'reading-status.js', globalThis);
-  Services.scriptloader.loadSubScript(rootURI + 'sync-column.js', globalThis);
+  Services.scriptloader.loadSubScript(rootURI + 'status-columns.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'notebook.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'context-menu.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'citation-draft.js', globalThis);
   Services.scriptloader.loadSubScript(rootURI + 'annotation-jump.js', globalThis);
-  NotableSyncColumn.register(id);
+  NotableStatusColumns.register(id);
   await NotableUI.start(rootURI);
   await Zotero.PreferencePanes.register({
     pluginID: id,
@@ -153,7 +153,7 @@ async function shutdown() {
   globalThis.NotableAnnotationRefresh?.unregister();
   globalThis.NotableAnnotationJump?.unregister();
   NotableReadingStatus?.unregister();
-  NotableSyncColumn?.unregister();
+  NotableStatusColumns?.unregister();
   if (NotableUI) await NotableUI.stop();
   for (const [path, endpoint] of Object.entries(notableEndpoints)) {
     if (Zotero.Server.Endpoints[path] === endpoint) delete Zotero.Server.Endpoints[path];

@@ -47,11 +47,12 @@ async function main() {
     notableRegisterLibraryEndpoint() {},
     NotableUI: {start: async () => {}},
     NotableReadingStatus: {register() {}},
-    NotableSyncColumn: {register() {}},
+    NotableStatusColumns: {register() {}},
     NotableAnnotationJump: {register() {}},
     NotableAnnotationRefresh: {register() {}, preserve: async () => {}},
     NotableReaderHighlightPaint: {register() {}, attach() {}}
   });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../zotero-support/library.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../zotero-support/bootstrap.js'), 'utf8'), context);
   await context.startup({id: 'notable-companion@local.invalid', rootURI: 'resource://test/'});
   const Endpoint = Zotero.Server.Endpoints['/api/notable/annotations/:itemKey'];

@@ -29,7 +29,7 @@ def observed_digest(path, cache):
     """Memoize observations only; actions still rehash before changing a file."""
     path = Path(path)
     stat = path.stat()
-    signature = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    signature = (str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     if signature not in cache:
         cache[signature] = digest_file(path)
     return cache[signature]
@@ -171,7 +171,7 @@ def inspect_document(path, *, evidence=False):
 
 
 def library_index(catalog, documents=None, *, cancelled=lambda: False, cache=None):
-    """Hash each local attachment once per operation, including managed baselines."""
+    """Index local attachments by observed digest, including managed baselines."""
     by_digest, by_key = defaultdict(list), {}
     cache = {} if cache is None else cache
     for row in catalog["attachments"]:

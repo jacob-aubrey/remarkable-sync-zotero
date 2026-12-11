@@ -122,7 +122,7 @@ var NotableAnnotationRefresh = {
   async resolve(itemID, location) {
     if (!/^[23456789ABCDEFGHIJKLMNPQRSTUVWXYZ]{8}$/.test(location?.annotationID || '')) return location;
     const attachment = await Zotero.Items.getAsync(itemID);
-    if (!attachment?.isPDFAttachment() || !attachment.getNote().includes('Notable pilot:')) return location;
+    if (!attachment?.isPDFAttachment() || !/(?:Managed by reMarkable Sync:|Notable pilot:)/.test(attachment.getNote())) return location;
     const current = await Zotero.Items.getByLibraryAndKeyAsync(attachment.libraryID, location.annotationID);
     if (current && !current.deleted) return location;
     const uri = Zotero.URI.getLibraryURI(attachment.libraryID) + '/items/' + location.annotationID;
